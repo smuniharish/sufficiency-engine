@@ -9,7 +9,8 @@ provenance engine.
 
 Each assessment is one AGXAI run, scoped by `application_id`, `tenant_id`, and
 the session ID as the thread. An audit record is written when the engine pauses
-for clarification and when it reaches a terminal outcome.
+for clarification, after an accepted response and before reassessment, and
+when it reaches a terminal outcome.
 
 | AGXAI record | Contents |
 | --- | --- |
@@ -29,11 +30,48 @@ requirement, question, evidence, or decision ID. Answer evidence has a distinct
 stable ID for each submission, and interaction events record validation
 outcomes without answer values.
 
-On resume, the engine verifies saved evidence, decisions, links, interactions,
-and the execution against the scoped AGXAI stores. An absent, inconsistent,
-or unavailable record produces a retryable `provenance_error` rather than a
-cached sufficient result. Restore both the session/checkpoint and its AGXAI
-records before retrying.
+Each trusted session or checkpoint stores fingerprints of the complete expected
+AGXAI models. The aggregate decision stores a keyed commitment to the
+assessment's policy-relevant state and audit references. Before replay, after
+delivery, and on resume, the engine verifies scoped execution and lifecycle
+events, interaction events, links, evidence, and every requirement and
+aggregate decision against those expectations. It rechecks after telemetry and
+before terminal notification. Missing, duplicated, altered, or unavailable
+expected records produce `provenance_error` rather than a sufficient result.
+Restore both the session/checkpoint and its AGXAI records before retrying.
+
+These checks assume the stores honor their scoped read and idempotent upsert
+contracts. Every saved session and checkpoint carries an HMAC seal over its
+complete state. Each session's AGXAI run ID is derived from its application,
+tenant, and session ID, so replacing the state with new IDs cannot escape the
+existing run. Verification also rejects any store record or archive artifact in
+the run that the trusted manifest or pending intent does not list. That
+detects records left behind by a rollback or a replaced state.
+
+Pass a host-held secret of at least 32 bytes as
+`SufficiencyEngine(integrity_key=...)` for durable persistence. Keep it outside
+the session, checkpoint, and AGXAI stores, and keep it stable. State saved under
+another key, or under no key, fails with `SerializationError`. With the key, an
+attacker who controls the state and the stores cannot forge or roll back a
+consistent history. Without it, the seal only detects corruption, because its
+salt is stored with the state.
+
+A lost session whose run still has AGXAI records fails with `provenance_error`
+until you call `delete_session`, which also removes an orphaned run. Session IDs
+therefore identify one assessment session per application and tenant, across
+standalone and LangGraph use. Previews keep random run IDs.
+
+The engine renews its session lease immediately before and after each AGXAI
+write, so a writer whose claim was superseded stops. AGXAI stores cannot reject
+a stale fencing token, so this narrows but does not close the window: a stale
+write that lands anyway is detected as a mismatch and fails closed. The stores
+have no shared transaction, so a privileged writer can still change records
+between verification and use. Protect and serialize access to all three stores.
+
+For direct `AGXAIAudit.verify` calls, create `AuditManifest.from_intent(intent,
+previous=previous_manifest)` from the trusted prepared intent and persist it
+before delivery. Verification without the expected manifest fails; never derive
+the expected manifest from the records being verified.
 
 ![Provenance delivery through the audit outbox](../../assets/diagrams/provenance-flow.png){ .diagram }
 

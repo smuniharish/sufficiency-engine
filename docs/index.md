@@ -99,7 +99,7 @@ Status: sufficient
 Sufficient: True
 Clarification rounds: 1
   platform: available, blocking=False
-Audited decisions: 2
+Audited decisions: 6
 ```
 
 Your application keeps the model, the conversation, and the work itself.

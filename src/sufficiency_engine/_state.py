@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from typing import Literal
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
@@ -22,7 +21,7 @@ from .models import (
     RequirementLineage,
 )
 from .persistence import SessionScope
-from .provenance import AuditIntent
+from .provenance import AuditIntent, AuditManifest
 
 
 class AssessmentState(BaseModel):
@@ -30,14 +29,14 @@ class AssessmentState(BaseModel):
 
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
-    schema_version: Literal[2] = 2
+    schema_version: Literal[3]
     scope: SessionScope
     task: str
-    source_references: tuple[UUID, ...] = ()
-    assessment_id: UUID = Field(default_factory=uuid4)
-    run_id: UUID = Field(default_factory=uuid4)
-    started_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
-    phase: Literal["discover", "waiting", "finished"] = "discover"
+    source_references: tuple[UUID, ...]
+    assessment_id: UUID
+    run_id: UUID
+    started_at: AwareDatetime
+    phase: Literal["discover", "waiting", "finished"]
     iterations: int = Field(default=0, ge=0)
     requirements: list[Requirement] = Field(default_factory=list)
     proposals: list[RequirementProposal] = Field(default_factory=list)
@@ -49,6 +48,8 @@ class AssessmentState(BaseModel):
     lineage: list[RequirementLineage] = Field(default_factory=list)
     warnings: list[Diagnostic] = Field(default_factory=list)
     errors: list[Diagnostic] = Field(default_factory=list)
+    audit_integrity_key: str = Field(pattern=r"^[0-9a-f]{64}$")
+    audit_manifest: AuditManifest | None = None
     pending_audit: AuditIntent | None = None
     pending_question_ids: list[UUID] = Field(default_factory=list)
     pending_assumption_ids: list[UUID] = Field(default_factory=list)

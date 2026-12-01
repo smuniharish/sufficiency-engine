@@ -14,11 +14,13 @@ from sufficiency_engine._clarification import (
     combine_related_questions,
     deduplicate_questions,
     validate_answer,
+    validate_response_size,
 )
 from sufficiency_engine._discovery import build_messages, discover, normalize_response
 from sufficiency_engine.config import EngineConfig, Limits
 from sufficiency_engine.embedding import EmbeddingModelABC
 from sufficiency_engine.exceptions import (
+    ClarificationError,
     ModelInvocationError,
     ModelResponseError,
     TransientModelError,
@@ -120,6 +122,45 @@ def test_answer_size_is_measured_as_utf8_json_bytes():
     assert validate_answer("é", AnswerType.STRING, AnswerConstraints(), 3) is not None
 
 
+def test_response_size_uses_compact_utf8_json_and_accepts_uuid_keys():
+    question_id, requirement_id = uuid4(), uuid4()
+    value = {
+        "answers": [{"question_id": question_id, "values": {requirement_id: "é\n"}}],
+        "cancelled": False,
+    }
+    json_value = {
+        "answers": [{"question_id": str(question_id), "values": {str(requirement_id): "é\n"}}],
+        "cancelled": False,
+    }
+    size = len(json.dumps(json_value, ensure_ascii=False, separators=(",", ":")).encode())
+    validate_response_size(value, size)
+    with pytest.raises(ClarificationError, match="response.*size"):
+        validate_response_size(value, size - 1)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"answer": float("nan")},
+        {"answer": {1, 2}},
+        {"answer": "\ud800"},
+        {1: "not a JSON key"},
+    ],
+)
+def test_response_size_rejects_non_json_values(value):
+    with pytest.raises(ClarificationError, match="response.*JSON"):
+        validate_response_size(value, 1_000)
+
+
+def test_response_size_rejects_cycles_and_large_collections():
+    cycle = []
+    cycle.append(cycle)
+    with pytest.raises(ClarificationError, match="response.*JSON"):
+        validate_response_size(cycle, 1_000)
+    with pytest.raises(ClarificationError, match="response.*size"):
+        validate_response_size([None] * 1_000, 20)
+
+
 def test_response_normalization_and_untrusted_schema():
     response = {"requirements": [proposal()]}
     assert (
@@ -140,6 +181,14 @@ def test_response_normalization_and_untrusted_schema():
     ):
         with pytest.raises(ModelResponseError):
             normalize_response(invalid, EngineConfig())
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_model_response_rejects_lone_unicode_surrogates(as_text):
+    response = {"requirements": [proposal(description="\ud800")]}
+    supplied = json.dumps(response) if as_text else response
+    with pytest.raises(ModelResponseError, match="valid discovery JSON"):
+        normalize_response(supplied, EngineConfig())
 
 
 def lineage(operation, parents, successors=()):
@@ -198,6 +247,60 @@ def test_structurally_inconsistent_proposals_are_rejected(response):
 def test_model_responses_exceeding_configured_bounds_are_rejected(response, limits, message):
     with pytest.raises(ModelResponseError, match=message):
         normalize_response(response, EngineConfig(limits=limits))
+
+
+def test_oversized_model_text_is_rejected_before_encoding():
+    class OversizedText(str):
+        def encode(self, *args, **kwargs):
+            raise AssertionError("oversized model text must not be encoded")
+
+    config = EngineConfig(limits=Limits(max_input_bytes=32))
+    with pytest.raises(ModelResponseError, match="configured size limit"):
+        normalize_response(OversizedText("x" * 257), config)
+
+
+def test_oversized_model_mapping_is_rejected_before_serialization(monkeypatch):
+    config = EngineConfig(limits=Limits(max_input_bytes=32))
+    response = {"requirements": [], "payload": "x" * 257}
+    original_dumps = json.dumps
+
+    def bounded_dumps(value, *args, **kwargs):
+        if value is response:
+            raise AssertionError("oversized model mapping must not be serialized")
+        return original_dumps(value, *args, **kwargs)
+
+    monkeypatch.setattr(json, "dumps", bounded_dumps)
+    with pytest.raises(ModelResponseError, match="configured size limit"):
+        normalize_response(response, config)
+
+
+def test_model_mapping_is_bounded_by_its_escaped_json_encoding():
+    response = {"requirements": [], "note": "\u00e9" * 100}
+    config = EngineConfig(limits=Limits(max_input_bytes=32))
+    validate_response_size(response, 256, model_response=True)
+    with pytest.raises(ModelResponseError, match="configured size limit"):
+        normalize_response(response, config)
+
+
+def test_model_mapping_preserves_json_scalar_key_normalization():
+    assumption = {
+        "description": "Use the supplied values",
+        "value": {1: "one", 2.5: "two", False: "no", None: "missing"},
+        "risk": "low",
+        "reversible": True,
+    }
+    response = normalize_response(
+        {"requirements": [proposal(necessity="may_assume", assumption=assumption)]},
+        EngineConfig(),
+    )
+    normalized = response.requirements[0].assumption
+    assert normalized is not None
+    assert normalized.value == {
+        "1": "one",
+        "2.5": "two",
+        "false": "no",
+        "null": "missing",
+    }
 
 
 async def test_transient_model_retry_is_bounded_and_validation_is_not_retried():

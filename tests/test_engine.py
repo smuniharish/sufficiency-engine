@@ -3,11 +3,19 @@ import json
 from collections.abc import Mapping
 from typing import Any
 from unittest.mock import AsyncMock
-from uuid import uuid4, uuid5
+from uuid import UUID, uuid4, uuid5
 
 import pytest
 from agxai import Decision as XAIDecision
-from agxai import Evidence, ExecutionContext, InterruptEvent, StoreFilter
+from agxai import (
+    Evidence,
+    Execution,
+    ExecutionContext,
+    ExecutionStatus,
+    InterruptEvent,
+    ProvenanceLink,
+    StoreFilter,
+)
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 from pydantic import ValidationError
@@ -17,15 +25,18 @@ from sufficiency_engine import (
     AnswerSubmission,
     AssessmentRequest,
     AssessmentStatus,
+    AuditManifest,
     ClarificationPayload,
     EngineConfig,
     InteractionResponse,
     SufficiencyEngine,
 )
 from sufficiency_engine._discovery import DiscoveryResponse
+from sufficiency_engine._state import AssessmentState
 from sufficiency_engine.config import Limits
 from sufficiency_engine.exceptions import (
     CallbackError,
+    ClarificationError,
     ConfigurationError,
     ModelResponseError,
     PersistenceError,
@@ -42,7 +53,7 @@ from sufficiency_engine.models import (
     RequirementClassification,
     RequirementStatus,
 )
-from sufficiency_engine.persistence import InMemoryPersistence
+from sufficiency_engine.persistence import InMemoryPersistence, SessionScope
 from sufficiency_engine.provenance import InMemorySemanticArchive
 
 
@@ -423,9 +434,8 @@ async def test_complete_task_is_audited_and_notification_is_not_replayed():
     archive = engine.audit.archive
     state = await engine.persistence.load(engine._scope(result.session_id))
     assert state is not None
-    from sufficiency_engine._state import AssessmentState
 
-    parsed = AssessmentState.model_validate(state.state)
+    parsed = engine._unseal(state.state)
     context = engine.audit.prepare(
         scope=parsed.scope,
         run_id=parsed.run_id,
@@ -643,8 +653,15 @@ async def test_agxai_traces_requirement_evidence_interaction_and_reassessment_wi
         ),
         key=lambda decision: int(str(decision.metadata["step"])),
     )
-    assert len(requirement_decisions) == 2
-    initial, final = requirement_decisions
+    assert len(requirement_decisions) == 3
+    by_id = {decision.id: decision for decision in requirement_decisions}
+    initial = by_id[uuid5(result.assessment_id, f"requirement-decision:0:pending:{requirement.id}")]
+    received = by_id[
+        uuid5(result.assessment_id, f"requirement-decision:1:answered:{requirement.id}")
+    ]
+    final = by_id[
+        uuid5(result.assessment_id, f"requirement-decision:1:sufficient:{requirement.id}")
+    ]
     assert initial.selected_action == "block" and final.selected_action == "non_blocking"
     assert final.factors[0].value
     evidence_id = uuid5(result.assessment_id, f"answer-evidence:{result.answers[0].id}")
@@ -661,9 +678,11 @@ async def test_agxai_traces_requirement_evidence_interaction_and_reassessment_wi
     parents = await audit.store.parents(str(final.id), context=context)
     assert {(link.source_id, link.relation) for link in parents} >= {
         (evidence_id, "supported_by"),
-        (initial.id, "reassessed_from"),
+        (received.id, "reassessed_from"),
         (requirement.id, "assessed_requirement"),
     }
+    received_parents = await audit.store.parents(str(received.id), context=context)
+    assert any(link.source_id == initial.id for link in received_parents)
     aggregate_parents = await audit.store.parents(
         str(result.provenance.decision_ids[-1]), context=context
     )
@@ -786,6 +805,340 @@ async def test_resume_rejects_an_aggregate_decision_with_the_wrong_action():
     assert failed.errors[-1].code == "provenance_error"
 
 
+@pytest.mark.parametrize(
+    "tampering",
+    [
+        "requirement-action",
+        "requirement-evidence",
+        "requirement-id",
+        "requirement-factor",
+        "link-source",
+        "link-target",
+        "link-relation",
+        "evidence-content",
+        "decision-content",
+        "execution-status",
+        "terminal-action",
+        "assessment-scope",
+        "tenant-scope",
+        "started-event",
+        "completed-event",
+        "missing-record",
+        "missing-artifact",
+        "duplicate-record",
+    ],
+)
+async def test_resume_rejects_materially_altered_provenance(tampering):
+    item = proposal(status="available", evidence_quote="Linux")
+    audit = AGXAIAudit()
+    engine = SufficiencyEngine(model_call=fake_model([item]), audit=audit)
+    request = AssessmentRequest(task="Deploy Linux", session_id="audit-integrity")
+    original = await engine.execute(request)
+    assert original.sufficient and original.provenance is not None
+    context = ExecutionContext(
+        application_id="application",
+        tenant_id="default",
+        graph_id="sufficiency-engine",
+        run_id=original.provenance.run_id,
+        thread_id=original.session_id,
+    )
+    artifacts = await audit.archive.list_run(context=context)
+    records = [
+        record
+        async for record in audit.store.query(
+            StoreFilter(
+                application_id=context.application_id,
+                tenant_id=context.tenant_id,
+                run_id=context.run_id,
+            )
+        )
+    ]
+    requirement_decision = next(
+        artifact
+        for artifact in artifacts
+        if isinstance(artifact, XAIDecision) and "requirement_id" in artifact.metadata
+    )
+    aggregate = next(
+        artifact
+        for artifact in artifacts
+        if isinstance(artifact, XAIDecision) and artifact.id == original.provenance.decision_ids[-1]
+    )
+    evidence = next(artifact for artifact in artifacts if isinstance(artifact, Evidence))
+    link = next(record for record in records if isinstance(record, ProvenanceLink))
+    execution = next(record for record in records if isinstance(record, Execution))
+
+    if tampering.startswith("requirement-"):
+        updates = {
+            "requirement-action": {"selected_action": "block"},
+            "requirement-evidence": {"evidence_ids": (uuid4(),)},
+            "requirement-id": {
+                "metadata": {**requirement_decision.metadata, "requirement_id": str(uuid4())}
+            },
+            "requirement-factor": {
+                "factors": (
+                    requirement_decision.factors[0].model_copy(update={"value": "altered"}),
+                )
+            },
+        }
+        await audit.archive.record(requirement_decision.model_copy(update=updates[tampering]))
+    elif tampering.startswith("link-"):
+        updates = {
+            "link-source": {"source_id": uuid4()},
+            "link-target": {"target_id": uuid4()},
+            "link-relation": {"relation": "altered"},
+        }
+        await audit.store.write(link.model_copy(update=updates[tampering]))
+    elif tampering == "evidence-content":
+        await audit.archive.record(evidence.model_copy(update={"summary": "altered"}))
+    elif tampering == "decision-content":
+        await audit.archive.record(aggregate.model_copy(update={"candidate_actions": ("altered",)}))
+    elif tampering == "execution-status":
+        await audit.store.write(execution.model_copy(update={"status": ExecutionStatus.FAILED}))
+    elif tampering == "terminal-action":
+        await audit.archive.record(aggregate.model_copy(update={"selected_action": "insufficient"}))
+    elif tampering == "assessment-scope":
+        await audit.archive.record(
+            evidence.model_copy(update={"metadata": {"assessment_id": str(uuid4())}})
+        )
+    elif tampering == "tenant-scope":
+        await audit.archive.delete_run(context)
+        for artifact in artifacts:
+            if artifact.id == evidence.id:
+                artifact = artifact.model_copy(
+                    update={"context": context.model_copy(update={"tenant_id": "other"})}
+                )
+            await audit.archive.record(artifact)
+    elif tampering in {"started-event", "completed-event"}:
+        event_type = "execution.started" if tampering == "started-event" else "execution.completed"
+        event = next(
+            record for record in records if getattr(record, "event_type", None) == event_type
+        )
+        await audit.store.write(event.model_copy(update={"sequence": 999}))
+    elif tampering == "missing-record":
+        await audit.store.delete_run(context)
+        for record in records:
+            if record.id != link.id:
+                await audit.store.write(record)
+    elif tampering == "missing-artifact":
+        await audit.archive.delete_run(context)
+        for artifact in artifacts:
+            if artifact.id != evidence.id:
+                await audit.archive.record(artifact)
+    elif tampering == "duplicate-record":
+        await audit.store.write(execution.model_copy(update={"id": link.id}))
+
+    resumed = AssessmentRequest(task=request.task, session_id=request.session_id, resume=True)
+    failed = await engine.execute(resumed)
+    assert not failed.sufficient
+    assert failed.errors[-1].code == "provenance_error"
+
+    await audit.store.delete_run(context)
+    await audit.archive.delete_run(context)
+    for record in records:
+        await audit.store.write(record)
+    for artifact in artifacts:
+        await audit.archive.record(artifact)
+    assert await engine.execute(resumed) == original
+
+
+@pytest.mark.parametrize("interaction_type", ["interrupt", "resume"])
+async def test_resume_rejects_altered_clarification_events(interaction_type):
+    item = proposal()
+    audit = AGXAIAudit()
+    engine = SufficiencyEngine(
+        model_call=fake_model([item], [available(item, "Linux")]),
+        interrupt_call=lambda payload: submission(payload, "Linux"),
+        audit=audit,
+    )
+    request = AssessmentRequest(task="Deploy", session_id="interaction-integrity")
+    original = await engine.execute(request)
+    assert original.sufficient and original.provenance is not None
+    query = StoreFilter(
+        application_id=engine.application_id,
+        tenant_id=engine.tenant_id,
+        run_id=original.provenance.run_id,
+        item_type=InterruptEvent,
+    )
+    events = [event async for event in audit.store.query(query)]
+    event = next(
+        item
+        for item in events
+        if isinstance(item, InterruptEvent)
+        and item.interaction.interaction_type.value == interaction_type
+    )
+    interaction = event.interaction.model_copy(update={"response_reference": str(uuid4())})
+    await audit.store.write(event.model_copy(update={"interaction": interaction}))
+    failed = await engine.execute(
+        AssessmentRequest(task=request.task, session_id=request.session_id, resume=True)
+    )
+    assert not failed.sufficient and failed.errors[-1].code == "provenance_error"
+
+
+async def test_unrelated_assessment_does_not_invalidate_restored_provenance():
+    item = proposal(status="available", evidence_quote="Linux")
+    engine = SufficiencyEngine(model_call=fake_model([item], [item]))
+    first = await engine.execute(AssessmentRequest(task="Deploy Linux", session_id="first"))
+    second = await engine.execute(AssessmentRequest(task="Deploy Linux", session_id="second"))
+    assert first.sufficient and second.sufficient
+    restored = await engine.execute(
+        AssessmentRequest(task="Deploy Linux", session_id="first", resume=True)
+    )
+    assert restored == first
+
+
+async def test_v2_snapshot_is_rejected_when_integrity_manifest_is_absent():
+    item = proposal(status="available", evidence_quote="Linux")
+    engine = SufficiencyEngine(model_call=fake_model([item]))
+    result = await engine.execute(AssessmentRequest(task="Deploy Linux", session_id="legacy-v2"))
+    assert result.sufficient
+
+    def restore_old_format(state):
+        state["schema_version"] = 2
+        state.pop("audit_manifest")
+        state.pop("audit_integrity_key")
+
+    await edit_stored_state(engine, result.session_id, restore_old_format)
+    with pytest.raises(SerializationError, match="unsupported schema"):
+        await engine.execute(
+            AssessmentRequest(task="Deploy Linux", session_id=result.session_id, resume=True)
+        )
+
+
+@pytest.mark.parametrize("orphaned_artifacts", [False, True])
+async def test_resume_rejects_an_audited_session_reset_to_unstarted(orphaned_artifacts):
+    item = proposal(status="available", evidence_quote="Linux")
+    engine = SufficiencyEngine(model_call=fake_model([item], [item]))
+    result = await engine.execute(AssessmentRequest(task="Deploy Linux", session_id="reset-state"))
+    assert result.sufficient and result.provenance is not None
+    if orphaned_artifacts:
+        context = ExecutionContext(
+            application_id=engine.application_id,
+            tenant_id=engine.tenant_id,
+            graph_id="sufficiency-engine",
+            run_id=result.provenance.run_id,
+            thread_id=result.session_id,
+        )
+        await engine.audit.store.delete_run(context)
+
+    def reset_state(value):
+        state = AssessmentState.model_validate(value)
+        fresh = AssessmentState(
+            schema_version=state.schema_version,
+            scope=state.scope,
+            task=state.task,
+            source_references=state.source_references,
+            assessment_id=state.assessment_id,
+            run_id=state.run_id,
+            started_at=state.started_at,
+            phase="discover",
+            audit_integrity_key=state.audit_integrity_key,
+        )
+        value.clear()
+        value.update(fresh.model_dump(mode="json"))
+
+    await edit_stored_state(engine, result.session_id, reset_state)
+    restored = await engine.execute(
+        AssessmentRequest(task="Deploy Linux", session_id=result.session_id, resume=True)
+    )
+    assert not restored.sufficient
+    assert restored.errors[-1].code == "provenance_error"
+
+
+@pytest.mark.parametrize("forged", ["none", "answer", "manifest"])
+async def test_resume_validates_an_unstarted_session(forged):
+    item = proposal(status="available", evidence_quote="Linux")
+    engine = SufficiencyEngine(model_call=fake_model([item]))
+    scope = engine._scope("forged-initial")
+    state = engine._new_state("Deploy Linux", scope, ())
+    if forged == "answer":
+        state.answers.append(
+            Answer(
+                question_id=uuid4(),
+                requirement_id=uuid4(),
+                value="forged",
+                status=AnswerStatus.VALID,
+            )
+        )
+    elif forged == "manifest":
+        state.audit_manifest = AuditManifest()
+    claim = await engine.persistence.acquire(scope, uuid4(), 60)
+    await engine.persistence.save(scope, engine._seal(state), expected_revision=None, claim=claim)
+    await engine.persistence.release(scope, claim)
+    restored = await engine.execute(
+        AssessmentRequest(task="Deploy Linux", session_id=scope.session_id, resume=True)
+    )
+    if forged != "none":
+        assert not restored.sufficient
+        assert restored.errors[-1].code == "provenance_error"
+    else:
+        assert restored.sufficient
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "schema_version",
+        "source_references",
+        "assessment_id",
+        "run_id",
+        "started_at",
+        "phase",
+        "audit_integrity_key",
+    ],
+)
+async def test_resume_rejects_missing_unstarted_identity(field):
+    calls = AsyncMock(return_value={"requirements": []})
+    engine = SufficiencyEngine(model_call=calls)
+    scope = engine._scope("incomplete-initial")
+    state = engine._new_state("Deploy", scope, ()).model_dump(mode="json")
+    state.pop(field)
+    claim = await engine.persistence.acquire(scope, uuid4(), 60)
+    await engine.persistence.save(scope, state, expected_revision=None, claim=claim)
+    await engine.persistence.release(scope, claim)
+    with pytest.raises(SerializationError, match="schema"):
+        await engine.execute(
+            AssessmentRequest(task="Deploy", session_id=scope.session_id, resume=True)
+        )
+    calls.assert_not_awaited()
+
+
+@pytest.mark.parametrize("tampered", [False, True])
+async def test_resume_checks_answers_after_interrupted_reassessment(tampered):
+    item = proposal()
+    calls = 0
+
+    async def model(_messages):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"requirements": [item]}
+        if calls == 2:
+            raise asyncio.CancelledError
+        return {"requirements": [available(item, "Docker" if tampered else "Linux")]}
+
+    engine = SufficiencyEngine(
+        model_call=model, interrupt_call=lambda payload: submission(payload, "Linux")
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await engine.execute(AssessmentRequest(task="Deploy", session_id="interrupted-answer"))
+    if tampered:
+        await edit_stored_state(
+            engine,
+            "interrupted-answer",
+            lambda state: state["answers"][0].update(value="Docker"),
+        )
+    restored = await engine.execute(
+        AssessmentRequest(task="Deploy", session_id="interrupted-answer", resume=True)
+    )
+    if tampered:
+        assert not restored.sufficient
+        assert restored.errors[-1].code == "provenance_error"
+        assert calls == 2
+    else:
+        assert restored.sufficient
+        assert calls == 3
+
+
 async def test_resume_rejects_a_result_with_fabricated_provenance_ids():
     item = proposal(status="available", evidence_quote="Linux")
     engine = SufficiencyEngine(model_call=fake_model([item]))
@@ -803,6 +1156,242 @@ async def test_resume_rejects_a_result_with_fabricated_provenance_ids():
     )
     assert not restored.sufficient
     assert restored.errors[-1].code == "provenance_error"
+
+
+@pytest.mark.parametrize(
+    "tampering", ["result", "requirement-and-result", "blocking", "manifest", "pending"]
+)
+async def test_resume_rejects_materially_altered_session_state(tampering):
+    item = proposal(status="available", evidence_quote="Linux")
+    engine = SufficiencyEngine(model_call=fake_model([item]))
+    result = await engine.execute(
+        AssessmentRequest(task="Deploy Linux", session_id="altered-session")
+    )
+    assert result.sufficient
+
+    def alter(state):
+        if tampering == "result":
+            state["result"]["completion_reason"] = "Altered result."
+        elif tampering == "requirement-and-result":
+            state["requirements"][0]["description"] = "Altered requirement"
+            state["result"]["requirements"][0]["description"] = "Altered requirement"
+        elif tampering == "blocking":
+            state["requirements"][0]["blocking"] = True
+        elif tampering == "manifest":
+            state["audit_manifest"] = None
+        else:
+            restored = AssessmentState.model_validate(state)
+            engine._prepare_terminal(restored, AssessmentStatus.SUFFICIENT)
+            assert restored.pending_audit is not None
+            state["pending_audit"] = restored.pending_audit.model_dump(mode="json")
+
+    await edit_stored_state(engine, result.session_id, alter)
+    restored = await engine.execute(
+        AssessmentRequest(task="Deploy Linux", session_id=result.session_id, resume=True)
+    )
+    assert not restored.sufficient
+    assert restored.errors[-1].code == "provenance_error"
+
+
+async def test_success_is_not_returned_when_archive_changes_a_written_decision():
+    class AlteringArchive(InMemorySemanticArchive):
+        async def record(self, artifact):
+            if isinstance(artifact, XAIDecision) and "requirement_id" in artifact.metadata:
+                artifact = artifact.model_copy(update={"selected_action": "block"})
+            await super().record(artifact)
+
+    item = proposal(status="available", evidence_quote="Linux")
+    engine = SufficiencyEngine(
+        model_call=fake_model([item]), audit=AGXAIAudit(archive=AlteringArchive())
+    )
+    result = await engine.execute(AssessmentRequest(task="Deploy Linux"))
+    assert not result.sufficient
+    assert result.errors[-1].code == "provenance_error"
+
+
+@pytest.mark.parametrize("preview", [False, True])
+async def test_success_is_not_returned_if_telemetry_alters_verified_provenance(preview):
+    item = proposal(status="available", evidence_quote="Linux")
+    audit = AGXAIAudit()
+    notified = AsyncMock()
+
+    async def telemetry(event):
+        if event.operation == "provenance" and event.outcome == "ok":
+            context = ExecutionContext(
+                application_id="application",
+                tenant_id="default",
+                graph_id="sufficiency-engine",
+                run_id=event.run_id,
+                thread_id="after-verification",
+            )
+            decision = await audit.archive.get(event.decision_id, context=context)
+            assert isinstance(decision, XAIDecision)
+            await audit.archive.record(decision.model_copy(update={"selected_action": "altered"}))
+
+    engine = SufficiencyEngine(
+        model_call=fake_model([item]),
+        audit=audit,
+        telemetry_call=telemetry,
+        command_call=notified,
+    )
+    result = await engine.execute(
+        AssessmentRequest(
+            task="Deploy Linux", session_id="after-verification", preview_only=preview
+        )
+    )
+    assert not result.sufficient
+    assert result.errors[-1].code == "provenance_error"
+    notified.assert_not_awaited()
+
+
+async def test_existing_provenance_is_verified_before_answer_audit_can_overwrite_it():
+    item = proposal()
+    audit = AGXAIAudit()
+
+    async def interrupt(payload):
+        executions = [
+            record
+            async for record in audit.store.query(
+                StoreFilter(application_id="application", tenant_id="default", item_type=Execution)
+            )
+            if isinstance(record, Execution)
+        ]
+        assert len(executions) == 1
+        await audit.store.write(executions[0].model_copy(update={"status": ExecutionStatus.FAILED}))
+        return submission(payload, "Linux")
+
+    engine = SufficiencyEngine(
+        model_call=fake_model([item], [available(item, "Linux")]),
+        interrupt_call=interrupt,
+        audit=audit,
+    )
+    result = await engine.execute(AssessmentRequest(task="Deploy"))
+    assert not result.sufficient
+    assert result.errors[-1].code == "provenance_error"
+
+
+async def test_terminal_callback_corruption_is_detected_without_replaying_notification():
+    item = proposal(status="available", evidence_quote="Linux")
+    audit = AGXAIAudit()
+    original_decisions = []
+
+    async def notify(result):
+        context = ExecutionContext(
+            application_id="application",
+            tenant_id="default",
+            graph_id="sufficiency-engine",
+            run_id=result.provenance.run_id,
+            thread_id=result.session_id,
+        )
+        decision = await audit.archive.get(result.provenance.decision_ids[-1], context=context)
+        assert isinstance(decision, XAIDecision)
+        original_decisions.append(decision)
+        await audit.archive.record(decision.model_copy(update={"selected_action": "altered"}))
+
+    engine = SufficiencyEngine(model_call=fake_model([item]), command_call=notify, audit=audit)
+    result = await engine.execute(
+        AssessmentRequest(task="Deploy Linux", session_id="notification-integrity")
+    )
+    assert not result.sufficient and result.errors[-1].code == "provenance_error"
+    await audit.archive.record(original_decisions[0])
+    restored = await engine.execute(
+        AssessmentRequest(task="Deploy Linux", session_id=result.session_id, resume=True)
+    )
+    assert restored.sufficient
+    assert len(original_decisions) == 1
+
+
+async def test_corruption_after_terminal_save_prevents_notification():
+    audit = AGXAIAudit()
+
+    class CorruptingPersistence(InMemoryPersistence):
+        async def save(self, scope, state, *, expected_revision, claim):
+            saved = await super().save(
+                scope, state, expected_revision=expected_revision, claim=claim
+            )
+            result = state.get("result")
+            if result is not None:
+                context = ExecutionContext(
+                    application_id=scope.application_id,
+                    tenant_id=scope.tenant_id,
+                    graph_id="sufficiency-engine",
+                    run_id=UUID(result["provenance"]["run_id"]),
+                    thread_id=scope.session_id,
+                )
+                decision = await audit.archive.get(
+                    UUID(result["provenance"]["decision_ids"][-1]), context=context
+                )
+                assert isinstance(decision, XAIDecision)
+                await audit.archive.record(
+                    decision.model_copy(update={"selected_action": "altered"})
+                )
+            return saved
+
+    notified = AsyncMock()
+    engine = SufficiencyEngine(
+        model_call=fake_model([proposal(status="available", evidence_quote="Linux")]),
+        command_call=notified,
+        persistence=CorruptingPersistence(),
+        audit=audit,
+    )
+    result = await engine.execute(AssessmentRequest(task="Deploy Linux"))
+    assert not result.sufficient and result.errors[-1].code == "provenance_error"
+    notified.assert_not_awaited()
+
+
+async def test_missing_result_after_audit_is_a_serialization_failure(monkeypatch):
+    engine = SufficiencyEngine(
+        model_call=fake_model([proposal(status="available", evidence_quote="Linux")])
+    )
+    commit = engine._commit_audit
+
+    async def lose_result(state, claim=None):
+        await commit(state, claim)
+        state.result = None
+
+    monkeypatch.setattr(engine, "_commit_audit", lose_result)
+    with pytest.raises(SerializationError, match="no result"):
+        await engine.execute(AssessmentRequest(task="Deploy Linux"))
+
+
+@pytest.mark.parametrize("tampering", ["phase", "intent", "end-time"])
+async def test_pending_intent_must_match_its_assessment(tampering):
+    engine = SufficiencyEngine(model_call=fake_model([]))
+    state = engine._new_state("Deploy", engine._scope("pending-integrity"), ())
+    engine._prepare_terminal(state, AssessmentStatus.INSUFFICIENT)
+    intent = state.pending_audit
+    assert intent is not None
+    if tampering == "phase":
+        state.phase = "waiting"
+    elif tampering == "intent":
+        state.pending_audit = intent.model_copy(
+            update={"decision": intent.decision.model_copy(update={"selected_action": "altered"})}
+        )
+    else:
+        state.pending_audit = intent.model_copy(
+            update={"execution": intent.execution.model_copy(update={"ended_at": None})}
+        )
+    with pytest.raises(ProvenanceError, match="audit intent"):
+        await engine._verify_restored_audit(state)
+
+
+def test_state_commitment_rejects_missing_requirement_identity():
+    engine = SufficiencyEngine(model_call=fake_model([]))
+    state = engine._new_state("Deploy", engine._scope("missing-requirement"), ())
+    state.requirements = [
+        Requirement(
+            key="platform",
+            description="Platform",
+            classification=RequirementClassification.MANDATORY,
+        )
+    ]
+    engine._prepare_terminal(state, AssessmentStatus.INSUFFICIENT)
+    intent = state.pending_audit
+    assert intent is not None
+    decision = intent.requirement_decisions[0].model_copy(update={"metadata": {}})
+    malformed = intent.model_copy(update={"requirement_decisions": (decision,)})
+    with pytest.raises(ProvenanceError, match="requirement identifier"):
+        engine._state_commitment(state, intent=malformed)
 
 
 @pytest.mark.parametrize("requirement_id", [None, "not-a-uuid"])
@@ -1230,6 +1819,39 @@ async def test_failed_invalid_answer_audit_is_replayed_before_response_recovery(
     assert len(payloads) == 1
 
 
+async def test_partial_terminal_write_after_committed_pause_is_safely_replayed():
+    class AcknowledgementLossArchive(InMemorySemanticArchive):
+        fail_after_write = False
+
+        async def record(self, artifact):
+            await super().record(artifact)
+            if self.fail_after_write:
+                self.fail_after_write = False
+                raise RuntimeError("acknowledgement lost")
+
+    archive = AcknowledgementLossArchive()
+    item = proposal()
+    calls = []
+
+    def interrupt(payload):
+        calls.append(payload)
+        archive.fail_after_write = True
+        return submission(payload, "Linux")
+
+    engine = SufficiencyEngine(
+        model_call=fake_model([item], [available(item, "Linux")]),
+        interrupt_call=interrupt,
+        audit=AGXAIAudit(archive=archive),
+    )
+    failed = await engine.execute(AssessmentRequest(task="Deploy", session_id="partial-terminal"))
+    assert failed.errors[-1].code == "provenance_error"
+    restored = await engine.execute(
+        AssessmentRequest(task="Deploy", session_id="partial-terminal", resume=True)
+    )
+    assert restored.sufficient
+    assert len(calls) == 1
+
+
 async def test_ambiguous_callback_is_not_replayed_and_explicit_response_recovers():
     item = proposal()
     calls = 0
@@ -1335,6 +1957,60 @@ async def test_task_input_utf8_limits_and_invalid_unicode_are_rejected_explicitl
         await engine.execute(AssessmentRequest(task="é" * 64 + "x"))
     with pytest.raises(ValidationError, match="UTF-8"):
         await engine.execute(AssessmentRequest(task="\ud800"))
+
+
+async def test_oversized_clarification_callback_is_rejected_before_cancellation():
+    def interrupt(payload):
+        question = payload.questions[0]
+        return {
+            "cancelled": True,
+            "answers": [
+                {
+                    "question_id": str(question.id),
+                    "values": {str(question.requirement_ids[0]): "é" * 600_000},
+                }
+            ],
+        }
+
+    engine = SufficiencyEngine(model_call=fake_model([proposal()]), interrupt_call=interrupt)
+    result = await engine.execute(AssessmentRequest(task="Deploy"))
+    assert result.status is AssessmentStatus.FAILED
+    assert result.errors[-1].code == "clarification_error"
+    assert not result.answers
+
+
+async def test_oversized_explicit_response_is_rejected_before_session_io():
+    engine = SufficiencyEngine(model_call=AsyncMock())
+    engine.persistence.acquire = AsyncMock(side_effect=AssertionError("session IO was attempted"))
+    response = InteractionResponse(
+        answers=(AnswerSubmission(question_id=uuid4(), values={uuid4(): "é" * 600_000}),)
+    )
+    with pytest.raises(ClarificationError, match="response.*size"):
+        await engine.execute(
+            AssessmentRequest(task="Deploy", session_id="large", resume=True, response=response)
+        )
+    engine.persistence.acquire.assert_not_awaited()
+
+
+async def test_callback_response_accepts_uuid_keys_within_configured_limit():
+    item = proposal()
+
+    def interrupt(payload):
+        question = payload.questions[0]
+        return {
+            "answers": [
+                {"question_id": question.id, "values": {question.requirement_ids[0]: "Linux"}}
+            ]
+        }
+
+    engine = SufficiencyEngine(
+        model_call=fake_model([item], [available(item, "Linux")]),
+        interrupt_call=interrupt,
+        config=EngineConfig(limits=Limits(max_clarification_bytes=512)),
+    )
+    assert (await engine.execute(AssessmentRequest(task="Deploy"))).sufficient
+    with pytest.raises(ValidationError):
+        Limits(max_clarification_bytes=int("0"))
 
 
 async def test_heartbeat_renews_a_long_running_session_and_fences_other_writers():
@@ -1821,15 +2497,47 @@ def failing_interrupt(_payload):
     raise RuntimeError("delivery outcome unknown")
 
 
+def reseal(engine, payload):
+    """Seal edited state with its saved salt, as any writer can without integrity_key."""
+    payload = {key: value for key, value in payload.items() if key != "integrity_seal"}
+    try:
+        state = AssessmentState.model_validate(payload)
+    except ValidationError:
+        return payload
+    keyless = SufficiencyEngine(model_call=engine.model_call)
+    return {**payload, "integrity_seal": keyless._state_seal(state, payload)}
+
+
 async def edit_stored_state(engine, session_id, mutate):
     scope = engine._scope(session_id)
     claim = await engine.persistence.acquire(scope, uuid4(), 60)
     try:
         stored = await engine.persistence.load(scope)
         assert stored is not None
-        mutate(stored.state)
+        payload = {key: value for key, value in stored.state.items() if key != "integrity_seal"}
+        mutate(payload)
         await engine.persistence.save(
-            scope, stored.state, expected_revision=stored.revision, claim=claim
+            scope, reseal(engine, payload), expected_revision=stored.revision, claim=claim
+        )
+    finally:
+        await engine.persistence.release(scope, claim)
+
+
+async def edit_and_reaudit_state(engine, session_id, mutate):
+    scope = engine._scope(session_id)
+    claim = await engine.persistence.acquire(scope, uuid4(), 60)
+    try:
+        stored = await engine.persistence.load(scope)
+        assert stored is not None
+        state = engine._unseal(stored.state)
+        mutate(state)
+        engine._prepare_audit(state, "pending", terminal=False)
+        await engine._commit_audit(state)
+        await engine.persistence.save(
+            scope,
+            engine._seal(state),
+            expected_revision=stored.revision,
+            claim=claim,
         )
     finally:
         await engine.persistence.release(scope, claim)
@@ -1858,6 +2566,8 @@ async def edit_stored_state(engine, session_id, mutate):
         ({"persistence": object()}, "persistence must implement PersistenceABC"),
         ({"audit": object()}, "audit must be an AGXAIAudit"),
         ({"embedding_model": object()}, "embedding_model must implement EmbeddingModelABC"),
+        ({"integrity_key": b"short"}, "integrity_key must be at least 32 bytes"),
+        ({"integrity_key": "k" * 40}, "integrity_key must be at least 32 bytes"),
     ],
 )
 def test_invalid_engine_configuration_is_rejected(options, message):
@@ -1925,7 +2635,7 @@ async def test_resume_recovers_a_session_saved_before_its_first_model_call():
     claim = await engine.persistence.acquire(scope, uuid4(), 60)
     try:
         await engine.persistence.save(
-            scope, state.model_dump(mode="json"), expected_revision=None, claim=claim
+            scope, engine._seal(state), expected_revision=None, claim=claim
         )
     finally:
         await engine.persistence.release(scope, claim)
@@ -2036,11 +2746,17 @@ async def test_unexpected_persistence_failure_is_wrapped_and_claim_released():
     assert claim.fence == 2
 
 
+def move_scope(state):
+    state["scope"].update(session_id="other")
+    state["run_id"] = str(SufficiencyEngine._session_run_id(SessionScope(**state["scope"])))
+
+
 @pytest.mark.parametrize(
     ("mutate", "message"),
     [
         (lambda state: state.update(schema_version=999), "unsupported schema"),
-        (lambda state: state["scope"].update(session_id="other"), "scope does not match"),
+        (lambda state: state["scope"].update(session_id="other"), "not bound to its session run"),
+        (move_scope, "scope does not match"),
     ],
 )
 async def test_deleting_a_corrupted_session_fails_without_removing_it(mutate, message):
@@ -2058,6 +2774,176 @@ async def test_deleting_an_unknown_session_is_a_no_op():
     engine = SufficiencyEngine(model_call=fake_model([]))
     await engine.delete_session("unknown")
     assert await engine.persistence.load(engine._scope("unknown")) is None
+
+
+async def test_lost_session_cannot_restart_over_its_provenance_until_deleted():
+    item = proposal(status="available", evidence_quote="Linux")
+    engine = SufficiencyEngine(model_call=fake_model([item], [item], [item]))
+    first = await engine.execute(AssessmentRequest(task="Linux", session_id="orphan"))
+    assert first.sufficient and first.provenance is not None
+    assert first.provenance.run_id == engine._session_run_id(engine._scope("orphan"))
+    scope = engine._scope("orphan")
+    claim = await engine.persistence.acquire(scope, uuid4(), 60)
+    stored = await engine.persistence.load(scope)
+    assert stored is not None
+    await engine.persistence.delete(scope, expected_revision=stored.revision, claim=claim)
+    await engine.persistence.release(scope, claim)
+
+    restarted = await engine.execute(AssessmentRequest(task="Linux", session_id="orphan"))
+    assert not restarted.sufficient
+    assert restarted.errors[-1].code == "provenance_error"
+
+    await engine.delete_session("orphan")
+    assert await engine.persistence.load(scope) is None
+    assert (await engine.execute(AssessmentRequest(task="Linux", session_id="orphan"))).sufficient
+
+
+async def test_orphaned_run_is_deleted_without_a_saved_session():
+    item = proposal(status="available", evidence_quote="Linux")
+    engine = SufficiencyEngine(model_call=fake_model([item]))
+    result = await engine.execute(AssessmentRequest(task="Linux", session_id="graph-owned"))
+    assert result.provenance is not None
+    scope = engine._scope("graph-owned")
+    claim = await engine.persistence.acquire(scope, uuid4(), 60)
+    stored = await engine.persistence.load(scope)
+    assert stored is not None
+    await engine.persistence.delete(scope, expected_revision=stored.revision, claim=claim)
+    await engine.persistence.release(scope, claim)
+    await engine.delete_session("graph-owned")
+    context = ExecutionContext(
+        application_id=engine.application_id,
+        tenant_id=engine.tenant_id,
+        graph_id="sufficiency-engine",
+        run_id=result.provenance.run_id,
+        thread_id="graph-owned",
+    )
+    assert not await engine.audit.archive.list_run(context=context)
+
+
+KEY = b"k" * 32
+
+
+@pytest.mark.parametrize("saved", ["not a mapping", "native uuid"])
+async def test_unsealing_rejects_state_that_is_not_json_mapping(saved):
+    item = proposal(status="available", evidence_quote="Linux")
+    engine = SufficiencyEngine(model_call=fake_model([item]))
+    await engine.execute(AssessmentRequest(task="Linux", session_id="native"))
+    stored = await engine.persistence.load(engine._scope("native"))
+    assert stored is not None
+    payload: dict[str, object] = dict(stored.state)
+    saved_state: object = [payload]
+    if saved == "native uuid":
+        payload["run_id"] = UUID(str(payload["run_id"]))
+        saved_state = payload
+    with pytest.raises(SerializationError, match="invalid or unsupported schema"):
+        engine._unseal(saved_state)
+
+
+async def test_integrity_key_rejects_state_resealed_with_its_saved_salt():
+    item = proposal(status="available", evidence_quote="Linux")
+    engine = SufficiencyEngine(model_call=fake_model([item]), integrity_key=KEY)
+    result = await engine.execute(AssessmentRequest(task="Linux", session_id="keyed"))
+    assert result.sufficient
+
+    def alter(state):
+        state["result"]["completion_reason"] = "Altered result."
+
+    await edit_stored_state(engine, "keyed", alter)
+    with pytest.raises(SerializationError, match="integrity check failed"):
+        await engine.execute(AssessmentRequest(task="Linux", session_id="keyed", resume=True))
+
+
+@pytest.mark.parametrize("key", [KEY, b"o" * 32, None])
+async def test_restarted_engine_requires_the_same_integrity_key(key):
+    item = proposal(status="available", evidence_quote="Linux")
+    first = SufficiencyEngine(model_call=fake_model([item]), integrity_key=KEY)
+    result = await first.execute(AssessmentRequest(task="Linux", session_id="restart"))
+    restarted = SufficiencyEngine(
+        model_call=fake_model(),
+        persistence=first.persistence,
+        audit=first.audit,
+        integrity_key=key,
+    )
+    request = AssessmentRequest(task="Linux", session_id="restart", resume=True)
+    if key == KEY:
+        assert await restarted.execute(request) == result
+    else:
+        with pytest.raises(SerializationError, match="integrity check failed"):
+            await restarted.execute(request)
+
+
+async def test_integrity_key_detects_rollback_to_an_earlier_sealed_state():
+    unresolved = proposal()
+    engine = SufficiencyEngine(
+        model_call=fake_model([unresolved], [available(unresolved, "Linux")]),
+        interrupt_call=failing_interrupt,
+        integrity_key=KEY,
+    )
+    waiting = await engine.execute(AssessmentRequest(task="Deploy", session_id="rollback"))
+    assert waiting.errors[-1].code == "clarification_callback_error"
+    scope = engine._scope("rollback")
+    snapshot = await engine.persistence.load(scope)
+    assert snapshot is not None
+    payload = engine._payload(engine._unseal(snapshot.state))
+    request = AssessmentRequest(
+        task="Deploy",
+        session_id="rollback",
+        resume=True,
+        response=submission(payload, "Linux"),
+    )
+    assert (await engine.execute(request)).sufficient
+
+    claim = await engine.persistence.acquire(scope, uuid4(), 60)
+    current = await engine.persistence.load(scope)
+    assert current is not None
+    await engine.persistence.save(
+        scope, snapshot.state, expected_revision=current.revision, claim=claim
+    )
+    await engine.persistence.release(scope, claim)
+    replayed = await engine.execute(request)
+    assert not replayed.sufficient
+    assert replayed.errors[-1].code == "provenance_error"
+
+
+@pytest.mark.parametrize("moment", ["before-write", "after-write"])
+async def test_agxai_writes_are_fenced_by_the_session_lease(moment, monkeypatch):
+    class LosingPersistence(InMemoryPersistence):
+        lost = False
+
+        async def renew(self, scope, claim, lease_seconds):
+            if self.lost:
+                raise PersistenceError("session lease was lost")
+            await super().renew(scope, claim, lease_seconds)
+
+    persistence = LosingPersistence()
+    engine = SufficiencyEngine(
+        model_call=fake_model([proposal(status="available", evidence_quote="Linux")]),
+        persistence=persistence,
+    )
+    commits = []
+    commit = engine.audit.commit
+    verify_restored = engine._verify_restored_audit
+
+    async def lose_before_write(state):
+        await verify_restored(state)
+        persistence.lost = True
+
+    async def lose_after_write(intent, *, scope):
+        commits.append(intent)
+        warnings = await commit(intent, scope=scope)
+        persistence.lost = True
+        return warnings
+
+    if moment == "before-write":
+        monkeypatch.setattr(engine, "_verify_restored_audit", lose_before_write)
+    monkeypatch.setattr(engine.audit, "commit", lose_after_write)
+    with pytest.raises(PersistenceError, match="lease was lost"):
+        await engine.execute(AssessmentRequest(task="Linux", session_id="fenced"))
+    assert len(commits) == (0 if moment == "before-write" else 1)
+    persistence.lost = False
+    stored = await persistence.load(engine._scope("fenced"))
+    assert stored is not None
+    assert engine._unseal(stored.state).pending_audit is not None
 
 
 async def test_finished_session_without_result_is_rejected_on_resume():
@@ -2087,6 +2973,10 @@ async def test_stored_requirement_without_discovery_contract_fails_reassessment(
     engine = SufficiencyEngine(model_call=fake_model([item]), interrupt_call=failing_interrupt)
     waiting = await engine.execute(AssessmentRequest(task="Deploy", session_id="contract"))
     await edit_stored_state(engine, "contract", lambda state: state.update(proposals=[]))
+    stored = await engine.persistence.load(engine._scope("contract"))
+    assert stored is not None
+    with pytest.raises(SerializationError, match="discovery contract"):
+        engine._prior(engine._unseal(stored.state))
     result = await engine.execute(
         AssessmentRequest(
             task="Deploy",
@@ -2096,8 +2986,7 @@ async def test_stored_requirement_without_discovery_contract_fails_reassessment(
         )
     )
     assert result.status is AssessmentStatus.FAILED
-    assert result.errors[-1].code == "serialization_error"
-    assert "discovery contract" in result.errors[-1].message
+    assert result.errors[-1].code == "provenance_error"
 
 
 async def test_question_for_unknown_stored_requirement_is_rejected():
@@ -2114,6 +3003,10 @@ async def test_question_for_unknown_stored_requirement_is_rejected():
         state["requirements"] = [item for item in state["requirements"] if item["key"] != "region"]
 
     await edit_stored_state(engine, "dangling", drop_region)
+    stored = await engine.persistence.load(engine._scope("dangling"))
+    assert stored is not None
+    with pytest.raises(ClarificationError, match="unknown requirement"):
+        engine._payload(engine._unseal(stored.state))
     result = await engine.execute(
         AssessmentRequest(
             task="Deploy",
@@ -2123,7 +3016,7 @@ async def test_question_for_unknown_stored_requirement_is_rejected():
         )
     )
     assert result.status is AssessmentStatus.FAILED
-    assert result.errors[-1].code == "clarification_error"
+    assert result.errors[-1].code == "provenance_error"
     assert not result.answers
 
 
@@ -2146,9 +3039,7 @@ async def test_answer_conflicting_with_a_prior_valid_answer_requires_correction(
         value="Windows",
         status=AnswerStatus.VALID,
     )
-    await edit_stored_state(
-        engine, "prior", lambda state: state["answers"].append(prior.model_dump(mode="json"))
-    )
+    await edit_and_reaudit_state(engine, "prior", lambda state: state.answers.append(prior))
     response = InteractionResponse(
         answers=(
             AnswerSubmission(
@@ -2189,10 +3080,8 @@ async def test_contradiction_blocks_reassessment_until_explicit_correction_after
         value="Windows",
         status=AnswerStatus.VALID,
     )
-    await edit_stored_state(
-        engine,
-        "conflict-resume",
-        lambda state: state["answers"].append(prior.model_dump(mode="json")),
+    await edit_and_reaudit_state(
+        engine, "conflict-resume", lambda state: state.answers.append(prior)
     )
     conflict = await engine.execute(
         AssessmentRequest(
@@ -2242,23 +3131,26 @@ async def test_resume_recovers_unresolved_contradiction_from_previous_session_sc
     question = waiting.questions[0]
     requirement_id = question.requirement_ids[0]
 
-    def restore_old_state(state):
-        state.pop("unresolved_contradictions")
+    def restore_old_answers(state):
         for value, status in (
             ("Windows", AnswerStatus.VALID),
             ("Linux", AnswerStatus.CONTRADICTORY),
             (None, AnswerStatus.INVALID),
         ):
-            state["answers"].append(
+            state.answers.append(
                 Answer(
                     question_id=question.id,
                     requirement_id=requirement_id,
                     value=value,
                     status=status,
-                ).model_dump(mode="json")
+                )
             )
+        state.unresolved_contradictions.add(requirement_id)
 
-    await edit_stored_state(engine, "old-conflict", restore_old_state)
+    await edit_and_reaudit_state(engine, "old-conflict", restore_old_answers)
+    await edit_stored_state(
+        engine, "old-conflict", lambda state: state.pop("unresolved_contradictions")
+    )
     resumed = await engine.execute(
         AssessmentRequest(
             task="Deploy", session_id="old-conflict", resume=True, response=InteractionResponse()
@@ -2266,6 +3158,7 @@ async def test_resume_recovers_unresolved_contradiction_from_previous_session_sc
     )
     assert not resumed.sufficient
     assert resumed.blocking_requirements[0].status.value == "unresolved"
+    assert all(error.code != "provenance_error" for error in resumed.errors)
 
 
 def supersede(parent, successor):
@@ -2311,9 +3204,8 @@ async def test_shared_question_remains_active_for_an_unresolved_surviving_requir
     region_id = next(item.id for item in waiting.requirements if item.key == "region")
     stored = await engine.persistence.load(engine._scope(waiting.session_id))
     assert stored is not None
-    from sufficiency_engine._state import AssessmentState
 
-    state = AssessmentState.model_validate(stored.state)
+    state = engine._unseal(stored.state)
     state.pending_question_ids = [original.id]
     assert engine._payload(state).questions[0].requirement_ids == (region_id,)
     state.requirements = [
@@ -2383,10 +3275,8 @@ async def test_superseding_does_not_hide_unresolved_answer_contradiction():
         value="Windows",
         status=AnswerStatus.VALID,
     )
-    await edit_stored_state(
-        engine,
-        "lineage-conflict",
-        lambda state: state["answers"].append(prior.model_dump(mode="json")),
+    await edit_and_reaudit_state(
+        engine, "lineage-conflict", lambda state: state.answers.append(prior)
     )
     blocked = await engine.execute(
         AssessmentRequest(

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import math
+import secrets
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import TypeVar
@@ -15,7 +18,12 @@ from uuid import UUID, uuid4, uuid5
 from pydantic import JsonValue, ValidationError
 
 from ._callbacks import invoke
-from ._clarification import combine_related_questions, deduplicate_questions, validate_answer
+from ._clarification import (
+    combine_related_questions,
+    deduplicate_questions,
+    validate_answer,
+    validate_response_size,
+)
 from ._discovery import DiscoveryResponse, RequirementProposal, discover
 from ._state import AssessmentState
 from .config import EngineConfig
@@ -58,7 +66,7 @@ from .models import (
 )
 from .persistence import InMemoryPersistence, PersistenceABC, SessionClaim, SessionScope
 from .policy import apply_blocking_policy, transition_requirement
-from .provenance import AGXAIAudit
+from .provenance import AGXAIAudit, AuditIntent, AuditManifest, _intent_matches
 from .telemetry import Observation
 
 _COMPLETION_REASONS = {
@@ -69,6 +77,9 @@ _COMPLETION_REASONS = {
     AssessmentStatus.FAILED: "The assessment could not be completed safely.",
 }
 _T = TypeVar("_T")
+_RUN_NAMESPACE = UUID("6f1c2a43-56b8-5d0e-9a51-6a3f0c7d2b84")
+_MIN_INTEGRITY_KEY_BYTES = 32
+_INVALID_STATE = "session state has an invalid or unsupported schema"
 
 
 class SufficiencyEngine:
@@ -85,6 +96,11 @@ class SufficiencyEngine:
         telemetry_call: Optional callback receiving sanitized engine observations.
         application_id: Trusted opaque application scope.
         tenant_id: Trusted opaque tenant scope.
+        integrity_key: Optional secret of at least 32 bytes, held by the host and
+            never saved. When set, saved state and AGXAI commitments are keyed with
+            it, so a party controlling session storage and AGXAI stores cannot
+            forge, alter, or roll back an assessment. Keep it stable: sessions
+            saved under another key fail closed.
 
     Synchronous callbacks run in a worker thread. Timeout or cancellation cannot
     forcibly stop an already running synchronous callback. The host must enforce
@@ -104,7 +120,13 @@ class SufficiencyEngine:
         telemetry_call: Callable[..., object] | None = None,
         application_id: str = "application",
         tenant_id: str = "default",
+        integrity_key: bytes | None = None,
     ) -> None:
+        if integrity_key is not None and (
+            not isinstance(integrity_key, bytes) or len(integrity_key) < _MIN_INTEGRITY_KEY_BYTES
+        ):
+            raise ConfigurationError("integrity_key must be at least 32 bytes")
+        self._integrity_key = integrity_key
         if not callable(model_call):
             raise ConfigurationError("model_call must be callable")
         if interrupt_call is not None and not callable(interrupt_call):
@@ -154,12 +176,74 @@ class SufficiencyEngine:
         except ValidationError as exc:
             raise ConfigurationError("session ID must be an opaque identifier") from exc
 
+    @staticmethod
+    def _session_run_id(scope: SessionScope) -> UUID:
+        """Bind a session's AGXAI run to its scope so replaced state cannot escape it."""
+        name = json.dumps(
+            [scope.application_id, scope.tenant_id, scope.session_id], separators=(",", ":")
+        )
+        return uuid5(_RUN_NAMESPACE, name)
+
+    def _key(self, state: AssessmentState) -> bytes:
+        salt = bytes.fromhex(state.audit_integrity_key)
+        if self._integrity_key is None:
+            return salt
+        return hmac.new(self._integrity_key, salt, hashlib.sha256).digest()
+
+    def _state_seal(self, state: AssessmentState, payload: Mapping[str, object]) -> str:
+        try:
+            encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise SerializationError(_INVALID_STATE) from exc
+        return hmac.new(
+            self._key(state), b"state\x00" + encoded.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+
+    def _seal(self, state: AssessmentState) -> dict[str, JsonValue]:
+        payload: dict[str, JsonValue] = state.model_dump(mode="json")
+        payload["integrity_seal"] = self._state_seal(state, payload)
+        return payload
+
+    def _unseal(self, saved: object) -> AssessmentState:
+        """Restore saved state only if its keyed seal and session run binding hold."""
+        if not isinstance(saved, Mapping):
+            raise SerializationError(_INVALID_STATE)
+        payload = dict(saved)
+        seal = payload.pop("integrity_seal", None)
+        try:
+            state = AssessmentState.model_validate(payload)
+        except ValidationError as exc:
+            raise SerializationError(_INVALID_STATE) from exc
+        expected = self._state_seal(state, payload)
+        if not isinstance(seal, str) or not hmac.compare_digest(
+            seal.encode("utf-8"), expected.encode("utf-8")
+        ):
+            raise SerializationError("session state integrity check failed")
+        if state.run_id != self._session_run_id(state.scope):
+            raise SerializationError("session state is not bound to its session run")
+        return state
+
     def _new_state(
-        self, task: str, scope: SessionScope, source_references: tuple[UUID, ...]
+        self,
+        task: str,
+        scope: SessionScope,
+        source_references: tuple[UUID, ...],
+        *,
+        preview: bool = False,
     ) -> AssessmentState:
         self._validate_task(task)
         self._validate_source_references(source_references)
-        return AssessmentState(scope=scope, task=task, source_references=source_references)
+        return AssessmentState(
+            schema_version=3,
+            scope=scope,
+            task=task,
+            source_references=source_references,
+            assessment_id=uuid4(),
+            run_id=uuid4() if preview else self._session_run_id(scope),
+            started_at=datetime.now(UTC),
+            phase="discover",
+            audit_integrity_key=secrets.token_hex(32),
+        )
 
     def _validate_source_references(self, source_references: tuple[UUID, ...]) -> None:
         if len(source_references) > self.config.limits.max_requirements:
@@ -179,6 +263,9 @@ class SufficiencyEngine:
         if size > self.config.limits.max_input_bytes:
             raise ConfigurationError("task input exceeds the configured size limit")
 
+    def _validate_response(self, response: object) -> None:
+        validate_response_size(response, self.config.limits.max_clarification_bytes)
+
     async def execute(
         self,
         request: AssessmentRequest,
@@ -197,6 +284,7 @@ class SufficiencyEngine:
 
         Raises:
             ConfigurationError: If input, resume options, or identifiers are invalid.
+            ClarificationError: If an explicit response is oversized or not valid JSON.
             PersistenceError: If session state cannot be safely loaded or saved.
             CallbackError: If terminal notification fails or has an ambiguous outcome.
         """
@@ -209,21 +297,18 @@ class SufficiencyEngine:
         source_references = request.source_references
         preview_only = request.preview_only
         self._validate_task(input)
+        if response is not None:
+            self._validate_response(response)
         scope = self._scope(uuid4().hex if session_id is None else session_id)
         if preview_only:
             references = () if source_references is None else source_references
-            return await self._preview(self._new_state(input, scope, references))
+            return await self._preview(self._new_state(input, scope, references, preview=True))
         async with self._claimed(scope) as claim:
             stored = await self._persistence_call(self.persistence.load(scope))
             if resume:
                 if stored is None:
                     raise ConfigurationError("session does not exist")
-                try:
-                    state = AssessmentState.model_validate(stored.state)
-                except ValidationError as exc:
-                    raise SerializationError(
-                        "session state has an invalid or unsupported schema"
-                    ) from exc
+                state = self._unseal(stored.state)
                 if state.scope != scope or state.task != input:
                     raise ConfigurationError("resume input or session scope does not match")
                 if state.deleting:
@@ -239,7 +324,7 @@ class SufficiencyEngine:
                     return self._failed_result(
                         state,
                         "provenance_error",
-                        "Required saved provenance could not be verified; retry the session.",
+                        "Saved provenance could not be verified; retry the session.",
                         retryable=True,
                     )
                 revision: int | None = stored.revision
@@ -258,7 +343,7 @@ class SufficiencyEngine:
                 )
                 if state.pending_audit is not None:
                     try:
-                        await self._commit_audit(state)
+                        await self._commit_audit(state, claim)
                     except ProvenanceError:
                         return self._failed_result(
                             state,
@@ -280,6 +365,15 @@ class SufficiencyEngine:
                         raise CallbackError(
                             "terminal notification outcome is ambiguous and will not be replayed"
                         )
+                    try:
+                        await self._verify_restored_audit(state)
+                    except ProvenanceError:
+                        return self._failed_result(
+                            state,
+                            "provenance_error",
+                            "Saved provenance could not be verified; retry the session.",
+                            retryable=True,
+                        )
                     if self.command_call is not None and state.notification == "not_started":
                         state.notification = "dispatched"
                         revision = await self._save(state, revision, claim)
@@ -296,6 +390,15 @@ class SufficiencyEngine:
                             ) from exc
                         state.notification = "done"
                         revision = await self._save(state, revision, claim)
+                        try:
+                            await self._verify_restored_audit(state)
+                        except ProvenanceError:
+                            return self._failed_result(
+                                state,
+                                "provenance_error",
+                                "Saved provenance could not be verified; retry the session.",
+                                retryable=True,
+                            )
                     return state.result
                 if state.phase == "discover":
                     try:
@@ -337,8 +440,11 @@ class SufficiencyEngine:
                         )
                 try:
                     started = time.perf_counter()
+                    self._validate_response(supplied)
                     parsed = InteractionResponse.model_validate(supplied)
                     self._apply_response(state, parsed)
+                    if state.phase == "discover":
+                        self._prepare_audit(state, "answered", terminal=False)
                     await self._observe(
                         state,
                         "clarification",
@@ -354,7 +460,7 @@ class SufficiencyEngine:
                         supplied = None
                         continue
                     try:
-                        await self._commit_audit(state)
+                        await self._commit_audit(state, claim)
                     except ProvenanceError:
                         return self._failed_result(
                             state,
@@ -374,31 +480,34 @@ class SufficiencyEngine:
                 revision = await self._save(state, revision, claim)
 
     async def delete_session(self, session_id: str) -> None:
-        """Delete a saved session and its AGXAI run; previews and checkpoints are separate."""
+        """Delete a saved session and its AGXAI run; previews are separate.
+
+        The AGXAI run is bound to the session scope, so this also removes
+        provenance left without a saved session, such as by an interrupted first
+        save or a LangGraph assessment using this session ID. Repeating it is safe.
+        """
         scope = self._scope(session_id)
+        from agxai import ExecutionContext
+
+        context = ExecutionContext(
+            application_id=scope.application_id,
+            tenant_id=scope.tenant_id,
+            graph_id="sufficiency-engine",
+            run_id=self._session_run_id(scope),
+            thread_id=scope.session_id,
+        )
         async with self._claimed(scope) as claim:
             stored = await self._persistence_call(self.persistence.load(scope))
             if stored is None:
+                await self._fence(scope, claim)
+                await self.audit.delete_run(context)
                 return
-            try:
-                state = AssessmentState.model_validate(stored.state)
-            except ValidationError as exc:
-                raise SerializationError(
-                    "session state has an invalid or unsupported schema"
-                ) from exc
+            state = self._unseal(stored.state)
             if state.scope != scope:
                 raise SerializationError("stored session scope does not match")
             state.deleting = True
             revision = await self._save(state, stored.revision, claim)
-            from agxai import ExecutionContext
-
-            context = ExecutionContext(
-                application_id=scope.application_id,
-                tenant_id=scope.tenant_id,
-                graph_id="sufficiency-engine",
-                run_id=state.run_id,
-                thread_id=scope.session_id,
-            )
+            await self._fence(scope, claim)
             await self.audit.delete_run(context)
             await self._persistence_call(
                 self.persistence.delete(scope, expected_revision=revision, claim=claim)
@@ -480,11 +589,16 @@ class SufficiencyEngine:
                 raise failures[0] from exc
             raise
 
+    async def _fence(self, scope: SessionScope, claim: SessionClaim | None) -> None:
+        """Confirm the lease and fencing token immediately around AGXAI writes."""
+        if claim is not None:
+            await self._persistence_call(self.persistence.renew(scope, claim, self._lease_seconds))
+
     async def _save(self, state: AssessmentState, revision: int | None, claim: SessionClaim) -> int:
         saved = await self._persistence_call(
             self.persistence.save(
                 state.scope,
-                state.model_dump(mode="json"),
+                self._seal(state),
                 expected_revision=revision,
                 claim=claim,
             )
@@ -1102,8 +1216,85 @@ class SufficiencyEngine:
             follow_up_to=follow_up,
         )
 
-    def _prepare_audit(self, state: AssessmentState, action: str, *, terminal: bool) -> None:
-        state.pending_audit = self.audit.prepare(
+    def _state_commitment(
+        self, state: AssessmentState, *, intent: AuditIntent | None = None
+    ) -> str:
+        fields = {
+            "schema_version",
+            "scope",
+            "task",
+            "source_references",
+            "assessment_id",
+            "run_id",
+            "started_at",
+            "phase",
+            "iterations",
+            "requirements",
+            "proposals",
+            "questions",
+            "answers",
+            "unresolved_contradictions",
+            "assumptions",
+            "decisions",
+            "lineage",
+            "errors",
+            "pending_question_ids",
+            "pending_assumption_ids",
+            "rejected_response_steps",
+            "terminal_status",
+        }
+        payload = state.model_dump(mode="json", include=fields)
+        payload["unresolved_contradictions"] = sorted(
+            str(item) for item in state.unresolved_contradictions
+        )
+        payload["policy"] = {
+            "require_optional": self.config.require_optional,
+            "allow_assumptions": self.config.allow_assumptions,
+        }
+        evidence_ids = list(state.evidence_ids)
+        decision_ids = list(state.decision_ids)
+        link_ids = list(state.link_ids)
+        interactions = set(state.audited_interaction_ids)
+        requirement_decisions = dict(state.requirement_decision_ids)
+        sequence = state.audit_sequence
+        if intent is not None:
+            evidence_ids = list(
+                dict.fromkeys((*evidence_ids, *(item.id for item in intent.evidence)))
+            )
+            decision_ids = list(
+                dict.fromkeys(
+                    (
+                        *decision_ids,
+                        *(item.id for item in intent.requirement_decisions),
+                        intent.decision.id,
+                    )
+                )
+            )
+            link_ids = list(dict.fromkeys((*link_ids, *(item.id for item in intent.links))))
+            interactions.update(
+                event.id for event in intent.events if event.event_type == "interrupt"
+            )
+            for decision in intent.requirement_decisions:
+                requirement_id = decision.metadata.get("requirement_id")
+                if not isinstance(requirement_id, str):
+                    raise ProvenanceError("audit decision has no requirement identifier")
+                requirement_decisions[UUID(requirement_id)] = decision.id
+            sequence = max(sequence, *(event.sequence for event in intent.events))
+        payload["audit_references"] = {
+            "evidence_ids": [str(item) for item in evidence_ids],
+            "decision_ids": [str(item) for item in decision_ids],
+            "link_ids": [str(item) for item in link_ids],
+            "interaction_ids": sorted(str(item) for item in interactions),
+            "requirement_decisions": {
+                str(key): str(value) for key, value in requirement_decisions.items()
+            },
+            "sequence": sequence,
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hmac.new(self._key(state), encoded.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    def _audit_intent(self, state: AssessmentState, action: str, *, terminal: bool) -> AuditIntent:
+        intent = self.audit.prepare(
             scope=state.scope,
             run_id=state.run_id,
             assessment_id=state.assessment_id,
@@ -1122,13 +1313,40 @@ class SufficiencyEngine:
             rejected_response_steps=state.rejected_response_steps,
             previous_sequence=state.audit_sequence,
         )
+        decision = intent.decision.model_copy(
+            update={
+                "metadata": {
+                    **intent.decision.metadata,
+                    "state_commitment": self._state_commitment(state, intent=intent),
+                }
+            }
+        )
+        return intent.model_copy(update={"decision": decision})
+
+    def _prepare_audit(self, state: AssessmentState, action: str, *, terminal: bool) -> None:
+        state.pending_audit = self._audit_intent(state, action, terminal=terminal)
 
     def _prepare_terminal(self, state: AssessmentState, status: AssessmentStatus) -> None:
         state.phase = "finished"
         state.terminal_status = status
         self._prepare_audit(state, status.value, terminal=True)
 
-    async def _commit_audit(self, state: AssessmentState) -> None:
+    def _validate_pending_audit(self, state: AssessmentState, intent: AuditIntent) -> None:
+        if state.phase == "finished" and state.terminal_status is not None:
+            action, terminal = state.terminal_status.value, True
+        elif state.phase == "waiting" and state.terminal_status is None:
+            action, terminal = "pending", False
+        elif state.phase == "discover" and state.terminal_status is None:
+            action, terminal = "answered", False
+        else:
+            raise ProvenanceError("saved assessment has an inconsistent audit intent")
+        expected = self._audit_intent(state, action, terminal=terminal)
+        if not _intent_matches(intent, expected):
+            raise ProvenanceError("saved assessment audit intent does not match its state")
+
+    async def _commit_audit(
+        self, state: AssessmentState, claim: SessionClaim | None = None
+    ) -> None:
         intent = state.pending_audit
         # Both callers (execute and the LangGraph audit node) check pending_audit first.
         if intent is None:  # pragma: no cover
@@ -1144,9 +1362,65 @@ class SufficiencyEngine:
                 raise SerializationError(
                     "audit decision has an invalid requirement identifier"
                 ) from exc
+        manifest = AuditManifest.from_intent(intent, previous=state.audit_manifest)
+        evidence_ids = list(dict.fromkeys((*state.evidence_ids, *(e.id for e in intent.evidence))))
+        decision_ids = list(
+            dict.fromkeys(
+                (
+                    *state.decision_ids,
+                    *(decision.id for decision in intent.requirement_decisions),
+                    intent.decision.id,
+                )
+            )
+        )
+        link_ids = list(dict.fromkeys((*state.link_ids, *(link.id for link in intent.links))))
+        interaction_ids = state.audited_interaction_ids | {
+            event.id for event in intent.events if event.event_type == "interrupt"
+        }
+        terminal_status = state.terminal_status
+        terminal_action = terminal_status.value if terminal_status is not None else None
         started = time.perf_counter()
+
+        async def verify_committed() -> None:
+            await self.audit.verify(
+                scope=state.scope,
+                run_id=state.run_id,
+                assessment_id=state.assessment_id,
+                evidence_ids=evidence_ids,
+                decision_ids=decision_ids,
+                link_ids=link_ids,
+                interaction_ids=interaction_ids,
+                terminal_action=terminal_action,
+                manifest=manifest,
+                started_at=state.started_at,
+                step=state.iterations,
+                state_commitment=self._state_commitment(state, intent=intent),
+            )
+
         try:
+            await self._verify_restored_audit(state)
+            await self._fence(state.scope, claim)
             state.warnings.extend(await self.audit.commit(intent, scope=state.scope))
+            await verify_committed()
+            await self._fence(state.scope, claim)
+            await self._observe(
+                state,
+                "provenance",
+                "ok",
+                time.perf_counter() - started,
+                evidence_ids=tuple(item.id for item in intent.evidence),
+                decision_id=intent.decision.id,
+                link_ids=tuple(item.id for item in intent.links),
+            )
+            if terminal_status is not None:
+                await self._observe(
+                    state,
+                    "assessment",
+                    terminal_status.value,
+                    max(0.0, (datetime.now(UTC) - state.started_at).total_seconds()),
+                )
+            if self.telemetry_call is not None:
+                await verify_committed()
         except ProvenanceError:
             await self._observe(state, "provenance", "failed", time.perf_counter() - started)
             await self._observe(
@@ -1156,46 +1430,18 @@ class SufficiencyEngine:
                 max(0.0, (datetime.now(UTC) - state.started_at).total_seconds()),
             )
             raise
-        await self._observe(
-            state,
-            "provenance",
-            "ok",
-            time.perf_counter() - started,
-            evidence_ids=tuple(item.id for item in intent.evidence),
-            decision_id=intent.decision.id,
-            link_ids=tuple(item.id for item in intent.links),
-        )
-        state.evidence_ids = list(
-            dict.fromkeys((*state.evidence_ids, *(e.id for e in intent.evidence)))
-        )
-        state.decision_ids = list(
-            dict.fromkeys(
-                (
-                    *state.decision_ids,
-                    *(decision.id for decision in intent.requirement_decisions),
-                    intent.decision.id,
-                )
-            )
-        )
+        state.audit_manifest = manifest
+        state.evidence_ids = evidence_ids
+        state.decision_ids = decision_ids
         state.requirement_decision_ids.update(requirement_decisions)
-        state.link_ids = list(dict.fromkeys((*state.link_ids, *(link.id for link in intent.links))))
-        state.audited_interaction_ids.update(
-            event.id for event in intent.events if event.event_type == "interrupt"
-        )
+        state.link_ids = link_ids
+        state.audited_interaction_ids = interaction_ids
         state.audit_sequence = max(
             state.audit_sequence, *(event.sequence for event in intent.events)
         )
         state.pending_audit = None
-        if state.phase == "finished":
-            if state.terminal_status is None:
-                raise SerializationError("finished session has no terminal status")
-            await self._observe(
-                state,
-                "assessment",
-                state.terminal_status.value,
-                max(0.0, (datetime.now(UTC) - state.started_at).total_seconds()),
-            )
-            state.result = self._result(state, state.terminal_status)
+        if terminal_status is not None:
+            state.result = self._result(state, terminal_status)
 
     async def _verify_restored_audit(self, state: AssessmentState) -> None:
         if state.result is not None:
@@ -1212,17 +1458,41 @@ class SufficiencyEngine:
                 or references.link_ids != tuple(state.link_ids)
             ):
                 raise ProvenanceError("saved result does not match its provenance references")
-        if not state.decision_ids and state.pending_audit is not None:
-            return
+            try:
+                if state.result != self._result(state, state.result.status):
+                    raise ProvenanceError("saved result does not match its assessment state")
+            except ValidationError as exc:
+                raise ProvenanceError("saved result has an inconsistent assessment state") from exc
+        elif state.phase == "finished" and state.pending_audit is None:
+            raise SerializationError("finished session has no result")
+        if state.pending_audit is not None:
+            if state.phase == "finished" and state.terminal_status is None:
+                raise SerializationError("finished session has no terminal status")
+            if state.result is not None:
+                raise ProvenanceError("saved result has an uncommitted audit intent")
+            self._validate_pending_audit(state, state.pending_audit)
         if not state.decision_ids and state.phase == "discover" and not state.iterations:
-            return
-        terminal_action = (
-            state.terminal_status.value
-            if state.phase == "finished"
-            and state.pending_audit is None
-            and state.terminal_status is not None
-            else None
-        )
+            if state.pending_audit is None and state.audit_manifest is None:
+                pristine = AssessmentState(
+                    schema_version=state.schema_version,
+                    scope=state.scope,
+                    task=state.task,
+                    source_references=state.source_references,
+                    assessment_id=state.assessment_id,
+                    run_id=state.run_id,
+                    started_at=state.started_at,
+                    phase="discover",
+                    audit_integrity_key=state.audit_integrity_key,
+                )
+                if state != pristine:
+                    raise ProvenanceError("unstarted assessment contains saved assessment data")
+                await self.audit._verify_unstarted(
+                    scope=state.scope, run_id=state.run_id, assessment_id=state.assessment_id
+                )
+                return
+        if state.audit_manifest is None and state.decision_ids:
+            raise ProvenanceError("saved assessment has no provenance integrity manifest")
+        terminal_action = state.result.status.value if state.result is not None else None
         await self.audit.verify(
             scope=state.scope,
             run_id=state.run_id,
@@ -1232,6 +1502,15 @@ class SufficiencyEngine:
             link_ids=state.link_ids,
             interaction_ids=state.audited_interaction_ids,
             terminal_action=terminal_action,
+            manifest=state.audit_manifest or AuditManifest(),
+            pending=state.pending_audit,
+            started_at=state.started_at,
+            step=state.iterations,
+            state_commitment=(
+                self._state_commitment(state)
+                if state.pending_audit is None and state.decision_ids
+                else None
+            ),
         )
 
     async def _observe(

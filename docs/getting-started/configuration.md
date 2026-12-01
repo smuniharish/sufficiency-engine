@@ -50,7 +50,19 @@ reported as an error; data is never silently truncated.
 | `max_dependency_edges` | 2,048 | Dependency edges across all requirements |
 | `max_questions` | 64 | Pending clarification questions |
 | `max_answer_bytes` | 16,384 | UTF-8 JSON bytes per answer |
+| `max_clarification_bytes` | 1,048,576 | Compact UTF-8 JSON bytes for the entire clarification response, including cancellation |
 | `callback_timeout_seconds` | 120 | Each model, interaction, notification, telemetry, and embedding call |
+
+Model responses are limited to eight times `max_input_bytes` in serialized
+UTF-8 JSON. Oversized text and mappings are rejected before materializing the
+complete encoded response. Source references are limited to `max_requirements`
+UUIDs. The prompt limit includes serialized prior requirements, questions, and
+answer history.
+
+Oversized explicit standalone responses raise `ClarificationError` before
+session access. Invalid callback responses follow the normal clarification
+error path. A standalone graph rejects an oversized resume before consuming its
+checkpoint; an embedded graph rejects it during response processing.
 
 ## Components
 
@@ -64,10 +76,13 @@ reported as an error; data is never silently truncated.
 | `embedding_model` | `None` | Optional semantic duplicate candidates; see [Semantic duplicates](../guide/how-to/semantic-duplicates.md) |
 | `telemetry_call` | `None` | Optional observer, such as [OpenTelemetry](../integrations/opentelemetry.md) |
 | `application_id`, `tenant_id` | `"application"`, `"default"` | The scope every session and audit record belongs to |
+| `integrity_key` | `None` | Host-held secret of at least 32 bytes that keys the saved-state seal and provenance commitment; see [Provenance](../guide/concepts/provenance.md) |
 
 The defaults keep everything in memory, which suits tests and examples but
 does not survive a restart. Configure durable storage before production; see
-[Use durable storage](../guide/how-to/durable-storage.md).
+[Use durable storage](../guide/how-to/durable-storage.md). With durable
+storage, also pass a stable `integrity_key` loaded from your secret manager;
+state saved under a different key cannot be resumed.
 
 ## Sync and async callbacks
 

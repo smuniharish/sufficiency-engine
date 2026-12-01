@@ -9,6 +9,20 @@ All packages with a stable release were selected at the latest stable version
 allowed by the existing compatibility bounds, except where noted. PyPI project
 pages link to each distribution's metadata and source repository.
 
+## Advisory and license snapshot
+
+On 2026-12-01, an OSV query of the 156 locked third-party package versions
+returned no matching advisories. This is a point-in-time database check, not a
+guarantee that the dependencies are vulnerability-free.
+
+Core runtime dependency metadata identifies Apache-2.0, MIT, and PSF-2.0
+licenses. Optional and development dependencies have additional obligations:
+the LangGraph stack includes MPL-2.0 components, the PostgreSQL integration
+group includes LGPL-3.0-only packages, and the optional BGE group can resolve
+NVIDIA proprietary components or packages with incomplete license metadata.
+Review the applicable licenses and redistribution terms for the dependencies
+and platform actually used; this metadata review is not legal advice.
+
 ## Build and runtime dependencies
 
 | Distribution | Role | Before | Latest stable on PyPI | Selected | Decision |

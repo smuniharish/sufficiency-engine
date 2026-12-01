@@ -17,6 +17,7 @@ from pydantic import (
 )
 
 from ._callbacks import invoke, is_async_callback
+from ._clarification import validate_response_size
 from .config import EngineConfig
 from .exceptions import CallbackError, ModelInvocationError, ModelResponseError, TransientModelError
 from .models import (
@@ -202,15 +203,17 @@ def normalize_response(value: object, config: EngineConfig) -> DiscoveryResponse
     """
     if not isinstance(value, (str, Mapping)):
         value = getattr(value, "content", None)
+    max_bytes = config.limits.max_input_bytes * 8
     try:
         if isinstance(value, str):
-            if len(value.encode("utf-8")) > config.limits.max_input_bytes * 8:
+            if len(value) > max_bytes or len(value.encode("utf-8")) > max_bytes:
                 raise ModelResponseError("model response exceeds the configured size limit")
             data = json.loads(value)
             json.dumps(data, allow_nan=False)
         elif isinstance(value, Mapping):
+            validate_response_size(value, max_bytes, model_response=True)
             encoded = json.dumps(value, allow_nan=False)
-            if len(encoded.encode("utf-8")) > config.limits.max_input_bytes * 8:
+            if len(encoded.encode("utf-8")) > max_bytes:
                 raise ModelResponseError("model response exceeds the configured size limit")
             data = json.loads(encoded)
         else:

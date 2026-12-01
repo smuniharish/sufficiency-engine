@@ -16,6 +16,10 @@ from a storage failure. Make connection/statement deadlines finite.
 type. Upsert by application, tenant, run, artifact type, and stable artifact ID.
 Reads and deletion must use the same scope and be isolated from returned-object
 mutation. Retry the same stable IDs after ambiguous writes.
+Keep integrity manifests in protected session/checkpoint state, and keep the
+engine's `integrity_key` outside every store. Do not reconstruct expected
+fingerprints from the records being checked. Do not add records to an
+assessment run outside the engine: verification rejects unlisted records.
 
 The archive alone is not the whole audit: configure a durable AGXAI provenance
 store for executions, canonical events, and links. Required recording failures

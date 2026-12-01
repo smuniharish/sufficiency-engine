@@ -15,10 +15,17 @@ from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from .._state import AssessmentState
 from ..engine import SufficiencyEngine
-from ..exceptions import ClarificationError, ConfigurationError, ProvenanceError, SufficiencyError
+from ..exceptions import (
+    ClarificationError,
+    ConfigurationError,
+    ProvenanceError,
+    SerializationError,
+    SufficiencyError,
+)
 from ..models import AssessmentRequest, AssessmentStatus, Diagnostic, InteractionResponse
 
 _embedded_call: ContextVar[bool] = ContextVar("sufficiency_embedded_graph_call", default=False)
+_AUDIT_RETRY_MESSAGE = "Required provenance could not be committed; retry the checkpointed intent."
 
 
 class AssessmentGraphInput(BaseModel):
@@ -73,8 +80,8 @@ def _restore_assessment(
     source_references: list[str] | None,
 ) -> AssessmentState:
     try:
-        assessment = AssessmentState.model_validate(saved)
-    except ValidationError as exc:
+        assessment = engine._unseal(saved)
+    except SerializationError as exc:
         raise ConfigurationError("checkpointed assessment state is invalid") from exc
     engine._validate_task(assessment.task)
     engine._validate_source_references(assessment.source_references)
@@ -85,7 +92,10 @@ def _restore_assessment(
         raise ConfigurationError("checkpointed session scope does not match assessment")
     if task != assessment.task:
         raise ConfigurationError("checkpointed task does not match assessment")
-    if source_references is not None:
+    if source_references is None:
+        if assessment.source_references:
+            raise ConfigurationError("checkpointed source references do not match assessment")
+    else:
         references = _source_references(source_references)
         engine._validate_source_references(references)
         if references != assessment.source_references:
@@ -104,6 +114,8 @@ class _AssessmentGraph:
         if isinstance(value, Command):
             if value.update is not None or value.goto or value.graph is not None:
                 raise ConfigurationError("graph resume may not update or redirect state")
+            if value.resume is not None:
+                self._engine._validate_response(value.resume)
             return value
         if isinstance(value, BaseModel):
             fields = {
@@ -141,8 +153,16 @@ class _AssessmentGraph:
         return request.model_dump(mode="json", include={"task", "session_id", "source_references"})
 
     def _check_checkpoint(self, value, snapshot) -> AssessmentState | None:
+        if snapshot is None:
+            if isinstance(value, Command) and not _embedded_call.get():
+                raise ConfigurationError("graph resume requires a trusted checkpoint")
+            return None
         saved = snapshot.values.get("assessment")
         if saved is None:
+            if snapshot.values.get("readiness") is not None:
+                raise ConfigurationError("checkpointed readiness has no assessment")
+            if isinstance(value, Command) and not _embedded_call.get():
+                raise ConfigurationError("graph resume requires a trusted checkpoint")
             return None
         assessment = _restore_assessment(
             self._engine,
@@ -151,6 +171,21 @@ class _AssessmentGraph:
             session_id=snapshot.values.get("session_id"),
             source_references=snapshot.values.get("source_references"),
         )
+        readiness = snapshot.values.get("readiness")
+        if readiness is not None:
+            if assessment.result is not None:
+                expected_readiness = assessment.result.model_dump(mode="json")
+            elif assessment.pending_audit is not None:
+                expected_readiness = self._engine._failed_result(
+                    assessment,
+                    "provenance_error",
+                    _AUDIT_RETRY_MESSAGE,
+                    retryable=True,
+                ).model_dump(mode="json")
+            else:
+                raise ConfigurationError("checkpointed readiness has no completed assessment")
+            if readiness != expected_readiness:
+                raise ConfigurationError("checkpointed readiness does not match assessment")
         if isinstance(value, Mapping):
             if value["task"] != assessment.task:
                 raise ConfigurationError("checkpointed task does not match")
@@ -186,45 +221,43 @@ class _AssessmentGraph:
     def invoke(self, value, config=None, **kwargs):
         value = self._input(value)
         snapshot = self._snapshot(config)
-        if snapshot is not None:
-            self._check_checkpoint(value, snapshot)
+        if self._check_checkpoint(value, snapshot) is not None:
+            raise ConfigurationError("checkpointed assessments require asynchronous invocation")
         return self._graph.invoke(value, config, **kwargs)
 
     async def ainvoke(self, value, config=None, **kwargs) -> _GraphResult:
         value = self._input(value)
         snapshot = await self._asnapshot(config)
-        if snapshot is not None:
-            assessment = self._check_checkpoint(value, snapshot)
-            if assessment is not None:
-                try:
-                    await self._engine._verify_restored_audit(assessment)
-                except ProvenanceError:
-                    if self._graph.checkpointer is None or _embedded_call.get():
-                        raise
-                    return {
-                        "readiness": self._engine._failed_result(
-                            assessment,
-                            "provenance_error",
-                            "Required checkpointed provenance could not be verified.",
-                            retryable=True,
-                        ).model_dump(mode="json")
-                    }
+        assessment = self._check_checkpoint(value, snapshot)
+        if assessment is not None:
+            try:
+                await self._engine._verify_restored_audit(assessment)
+            except ProvenanceError:
+                if self._graph.checkpointer is None or _embedded_call.get():
+                    raise
+                return {
+                    "readiness": self._engine._failed_result(
+                        assessment,
+                        "provenance_error",
+                        "Required checkpointed provenance could not be verified.",
+                        retryable=True,
+                    ).model_dump(mode="json")
+                }
         return await self._graph.ainvoke(value, config, **kwargs)
 
     def stream(self, value, config=None, **kwargs):
         value = self._input(value)
         snapshot = self._snapshot(config)
-        if snapshot is not None:
-            self._check_checkpoint(value, snapshot)
+        if self._check_checkpoint(value, snapshot) is not None:
+            raise ConfigurationError("checkpointed assessments require asynchronous invocation")
         return self._graph.stream(value, config, **kwargs)
 
     async def astream(self, value, config=None, **kwargs):
         value = self._input(value)
         snapshot = await self._asnapshot(config)
-        if snapshot is not None:
-            assessment = self._check_checkpoint(value, snapshot)
-            if assessment is not None:
-                await self._engine._verify_restored_audit(assessment)
+        assessment = self._check_checkpoint(value, snapshot)
+        if assessment is not None:
+            await self._engine._verify_restored_audit(assessment)
         async for item in self._graph.astream(value, config, **kwargs):
             yield item
 
@@ -290,12 +323,12 @@ def build_assessment_graph(
                 engine._prepare_terminal(assessment, AssessmentStatus.FAILED)
         return {
             "session_id": assessment.scope.session_id,
-            "assessment": assessment.model_dump(mode="json"),
+            "assessment": engine._seal(assessment),
             "readiness": None,
         }
 
     async def audit(state: AssessmentGraphState) -> dict[str, JsonValue]:
-        assessment = AssessmentState.model_validate(state.assessment)
+        assessment = engine._unseal(state.assessment)
         if assessment.pending_audit is not None:
             try:
                 await engine._commit_audit(assessment)
@@ -305,15 +338,15 @@ def build_assessment_graph(
                 failed = engine._failed_result(
                     assessment,
                     "provenance_error",
-                    "Required provenance could not be committed; retry the checkpointed intent.",
+                    _AUDIT_RETRY_MESSAGE,
                     retryable=True,
                 )
                 return {
-                    "assessment": assessment.model_dump(mode="json"),
+                    "assessment": engine._seal(assessment),
                     "readiness": failed.model_dump(mode="json"),
                 }
         return {
-            "assessment": assessment.model_dump(mode="json"),
+            "assessment": engine._seal(assessment),
             "readiness": assessment.result.model_dump(mode="json") if assessment.result else None,
         }
 
@@ -323,17 +356,20 @@ def build_assessment_graph(
         return "interrupt"
 
     def interrupt_node(state: AssessmentGraphState) -> dict[str, JsonValue]:
-        assessment = AssessmentState.model_validate(state.assessment)
+        assessment = engine._unseal(state.assessment)
         value = interrupt(engine._payload(assessment).model_dump(mode="json"))
         return {"response": value}
 
     async def apply_response(state: AssessmentGraphState) -> dict[str, JsonValue]:
-        assessment = AssessmentState.model_validate(state.assessment)
+        assessment = engine._unseal(state.assessment)
         await engine._verify_restored_audit(assessment)
         try:
             started = time.perf_counter()
+            engine._validate_response(state.response)
             response = InteractionResponse.model_validate(state.response)
             engine._apply_response(assessment, response)
+            if assessment.phase == "discover":
+                engine._prepare_audit(assessment, "answered", terminal=False)
             await engine._observe(
                 assessment,
                 "clarification",
@@ -344,7 +380,7 @@ def build_assessment_graph(
             engine._reject_response(assessment)
             if assessment.phase != "finished":
                 engine._prepare_audit(assessment, "pending", terminal=False)
-        return {"assessment": assessment.model_dump(mode="json"), "response": None}
+        return {"assessment": engine._seal(assessment), "response": None}
 
     builder = StateGraph(
         AssessmentGraphState,
@@ -353,12 +389,18 @@ def build_assessment_graph(
     )
     builder.add_node("prepare", prepare)
     builder.add_node("audit", audit)
+    builder.add_node("audit_response", audit)
     builder.add_node("interrupt", interrupt_node)
     builder.add_node("apply_response", apply_response)
     builder.add_edge(START, "prepare")
     builder.add_edge("prepare", "audit")
     builder.add_conditional_edges("audit", route, {"done": END, "interrupt": "interrupt"})
     builder.add_edge("interrupt", "apply_response")
-    builder.add_edge("apply_response", "prepare")
+    builder.add_edge("apply_response", "audit_response")
+    builder.add_conditional_edges(
+        "audit_response",
+        lambda state: "done" if state.readiness is not None else "prepare",
+        {"done": END, "prepare": "prepare"},
+    )
     graph = builder.compile(checkpointer=checkpointer, name="sufficiency_assessment")
     return _AssessmentGraph(graph, engine)
