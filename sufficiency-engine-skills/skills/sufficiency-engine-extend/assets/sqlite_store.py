@@ -35,7 +35,7 @@ from agxai import (
     SemanticArtifact,
 )
 from agxai.core.models import MemoryReference
-from pydantic import JsonValue, ValidationError
+from pydantic import JsonValue
 
 from sufficiency_engine import PersistenceABC, SemanticArchiveABC, SessionScope
 from sufficiency_engine.exceptions import SerializationError, SessionConflictError
@@ -211,7 +211,7 @@ class SQLitePersistence(PersistenceABC):
             return StoredSession.model_validate(
                 {"version": row[0], "revision": row[1], "state": json.loads(row[2])}
             )
-        except (ValueError, ValidationError) as exc:
+        except ValueError as exc:
             raise SerializationError("stored session is invalid or has an unknown version") from exc
 
     async def save(

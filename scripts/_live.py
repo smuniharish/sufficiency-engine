@@ -40,7 +40,7 @@ def live_settings() -> LiveSettings | None:
 
 def live_model_call(settings: LiveSettings) -> Callable[..., Awaitable[str]]:
     """Build the documented example adapter, verifying TLS with the OS trust store."""
-    import httpx
+    import httpx2
     import truststore
     from openai import AsyncOpenAI
     from openai_compatible import make_model_call
@@ -48,7 +48,7 @@ def live_model_call(settings: LiveSettings) -> Callable[..., Awaitable[str]]:
     client = AsyncOpenAI(
         api_key=settings.api_key,
         base_url=settings.base_url,
-        http_client=httpx.AsyncClient(
+        http_client=httpx2.AsyncClient(
             verify=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT), timeout=120.0
         ),
     )

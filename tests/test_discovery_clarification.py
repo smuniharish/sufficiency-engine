@@ -1,18 +1,21 @@
 import asyncio
 import json
 import string
+import threading
 from uuid import uuid4
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
+from pydantic import JsonValue
 
+from sufficiency_engine import _callbacks
 from sufficiency_engine._clarification import (
     combine_related_questions,
     deduplicate_questions,
     validate_answer,
 )
-from sufficiency_engine._discovery import discover, normalize_response
+from sufficiency_engine._discovery import build_messages, discover, normalize_response
 from sufficiency_engine.config import EngineConfig, Limits
 from sufficiency_engine.embedding import EmbeddingModelABC
 from sufficiency_engine.exceptions import (
@@ -243,6 +246,101 @@ async def test_permanent_failure_does_not_retry_and_callback_timeout_is_bounded(
         await discover(slow, "task", [], config)
 
 
+async def test_sync_model_timeout_does_not_retry_a_still_running_callback():
+    release = threading.Event()
+    started = threading.Event()
+    calls = 0
+
+    def blocked(_messages):
+        nonlocal calls
+        calls += 1
+        started.set()
+        release.wait(5)
+        return {"requirements": [proposal()]}
+
+    config = EngineConfig(max_model_retries=2, limits=Limits(callback_timeout_seconds=0.05))
+    try:
+        with pytest.raises(ModelInvocationError):
+            await discover(blocked, "task", [], config)
+        assert started.is_set()
+        assert calls == 1
+    finally:
+        release.set()
+
+
+async def test_timed_out_sync_callbacks_keep_capacity_until_threads_finish(monkeypatch):
+    monkeypatch.setattr(_callbacks, "_sync_slots", threading.BoundedSemaphore(1))
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def blocked(_messages):
+        started.set()
+        try:
+            release.wait(5)
+        finally:
+            finished.set()
+        return {"requirements": [proposal()]}
+
+    config = EngineConfig(max_model_retries=2, limits=Limits(callback_timeout_seconds=0.05))
+    try:
+        with pytest.raises(ModelInvocationError, match="synchronous model callback timed out"):
+            await discover(blocked, "task", [], config)
+        assert started.is_set()
+        with pytest.raises(ModelInvocationError, match="callback capacity is exhausted"):
+            await discover(lambda _messages: {"requirements": [proposal()]}, "task", [], config)
+    finally:
+        release.set()
+        assert await asyncio.to_thread(finished.wait, 2)
+
+
+async def test_sync_callback_submission_failure_releases_capacity(monkeypatch):
+    class ClosedExecutor:
+        def submit(self, *_args):
+            raise RuntimeError("executor closed")
+
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(_callbacks, "_sync_slots", slots)
+    monkeypatch.setattr(_callbacks, "_sync_executor", ClosedExecutor())
+    with pytest.raises(RuntimeError, match="executor closed"):
+        await _callbacks.invoke(lambda _value: None, None, 1)
+    assert slots.acquire(blocking=False)
+    slots.release()
+
+
+async def test_discovery_prompt_is_bounded_in_utf8_bytes_before_model_call():
+    task = "Déploy"
+    prior: list[dict[str, JsonValue]] = [{"answers": ["é" * 10]}]
+    messages = build_messages(task, prior)
+    size = len(json.dumps(messages, ensure_ascii=False).encode("utf-8"))
+    calls = 0
+
+    async def model(_messages):
+        nonlocal calls
+        calls += 1
+        return {"requirements": [proposal()]}
+
+    with pytest.raises(ModelInvocationError, match="prompt.*size"):
+        await discover(model, task, prior, EngineConfig(limits=Limits(max_prompt_bytes=size - 1)))
+    assert calls == 0
+    result = await discover(model, task, prior, EngineConfig(limits=Limits(max_prompt_bytes=size)))
+    assert result.requirements
+    assert calls == 1
+
+
+async def test_invalid_unicode_in_discovery_prompt_is_rejected_before_model_call():
+    calls = 0
+
+    async def model(_messages):
+        nonlocal calls
+        calls += 1
+        return {"requirements": [proposal()]}
+
+    with pytest.raises(ModelInvocationError, match="valid UTF-8 JSON"):
+        await discover(model, "task", [{"answers": ["\ud800"]}], EngineConfig())
+    assert calls == 0
+
+
 async def test_preview_discovery_requests_optional_questions_without_changing_normal_prompt():
     prompts = []
 
@@ -303,8 +401,8 @@ class BadEmbedding(EmbeddingModelABC):
 
 
 async def test_embedding_failure_preserves_questions_and_warns():
-    first = question()
-    second = question("Which platform is prohibited?", requirement_ids=first.requirement_ids)
+    first = question("Which platform should be used?")
+    second = question("Which platform should be used now?", requirement_ids=first.requirement_ids)
     kept, warnings = await deduplicate_questions([first, second], BadEmbedding())
     assert kept == (first, second)
     assert warnings[0].code == "embedding_unavailable"
@@ -345,11 +443,19 @@ class InconsistentFloat(float):
     ],
 )
 async def test_invalid_embedding_vectors_fall_back_to_conservative_matching(vectors):
-    first = question()
-    second = question("Which platform is prohibited?", requirement_ids=first.requirement_ids)
+    first = question("Which platform should be used?")
+    second = question("Which platform should be used now?", requirement_ids=first.requirement_ids)
     kept, warnings = await deduplicate_questions([first, second], StaticEmbedding(vectors))
     assert kept == (first, second)
     assert [warning.code for warning in warnings] == ["embedding_unavailable"]
+
+
+async def test_embedding_is_not_called_without_compatible_lexical_candidates():
+    first = question()
+    unrelated = question("Which region?", requirement_ids=first.requirement_ids)
+    kept, warnings = await deduplicate_questions([first, unrelated], BadEmbedding())
+    assert kept == (first, unrelated)
+    assert not warnings
 
 
 async def test_dissimilar_embeddings_produce_no_duplicate_warning():

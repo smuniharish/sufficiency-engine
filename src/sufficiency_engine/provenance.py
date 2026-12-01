@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import threading
 from abc import abstractmethod
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from uuid import UUID, uuid5
 
 from agxai import (
     CanonicalEvent,
+    DecisionFactor,
     DecisionType,
     Evidence,
     EvidenceType,
@@ -18,13 +20,16 @@ from agxai import (
     ExecutionContext,
     ExecutionStatus,
     FailureMode,
+    HumanInteraction,
+    HumanInteractionType,
     InMemoryProvenanceStore,
+    InterruptEvent,
     ObservabilityProvider,
     ProvenanceLink,
     ProvenanceStore,
-    Run,
     SemanticArtifact,
     SourceReference,
+    StoreFilter,
     XAIConfig,
     XAIPlugin,
     XAIRuntime,
@@ -41,7 +46,7 @@ from agxai.core.models import (
 from pydantic import BaseModel, ConfigDict
 
 from .exceptions import ProvenanceError
-from .models import Diagnostic, Requirement
+from .models import Answer, ClarificationQuestion, Decision, Diagnostic, Requirement
 from .persistence import SessionScope
 
 
@@ -118,6 +123,7 @@ class AuditIntent(BaseModel):
     execution: Execution
     evidence: tuple[Evidence, ...]
     decision: XAIDecision
+    requirement_decisions: tuple[XAIDecision, ...] = ()
     links: tuple[ProvenanceLink, ...]
     events: tuple[CanonicalEvent, ...] = ()
 
@@ -133,8 +139,13 @@ class AGXAIAudit:
         observer: ObservabilityProvider | None = None,
         operation_timeout: float = 10.0,
     ) -> None:
-        if operation_timeout <= 0:
-            raise ValueError("operation_timeout must be positive")
+        if (
+            isinstance(operation_timeout, bool)
+            or not isinstance(operation_timeout, (int, float))
+            or not math.isfinite(operation_timeout)
+            or operation_timeout <= 0
+        ):
+            raise ValueError("operation_timeout must be finite and positive")
         self.store = store if store is not None else InMemoryProvenanceStore()
         self.archive = archive if archive is not None else InMemorySemanticArchive()
         if observer is not None and not isinstance(observer, ObservabilityProvider):
@@ -163,6 +174,14 @@ class AGXAIAudit:
         requirements: Sequence[Requirement],
         terminal: bool,
         source_references: tuple[UUID, ...] = (),
+        questions: Sequence[ClarificationQuestion] = (),
+        answers: Sequence[Answer] = (),
+        decisions: Sequence[Decision] = (),
+        previous_requirement_decisions: Mapping[UUID, UUID] | None = None,
+        previous_aggregate_id: UUID | None = None,
+        audited_interaction_ids: Collection[UUID] = (),
+        rejected_response_steps: Sequence[int] = (),
+        previous_sequence: int = 0,
     ) -> AuditIntent:
         """Prepare replayable AGXAI models without raw task or answer contents."""
         if action not in {
@@ -203,25 +222,46 @@ class AGXAIAudit:
             uuid5(assessment_id, f"source:{source_id}"): source_id
             for source_id in source_references
         }
+        answer_by_evidence = {
+            uuid5(assessment_id, f"answer-evidence:{answer.id}"): answer for answer in answers
+        }
         evidence_ids.update(source_by_evidence)
+        evidence_ids.update(answer_by_evidence)
         for requirement in requirements:
             evidence_ids.update(requirement.source_evidence_ids)
-        evidence = tuple(
-            Evidence(
-                id=evidence_id,
-                evidence_type=EvidenceType.STATE,
-                context=context,
-                source=SourceReference(
-                    source_id=source_by_evidence.get(evidence_id, evidence_id),
-                    source_type=(
-                        "application_reference"
-                        if evidence_id in source_by_evidence
-                        else "supplied_information"
-                    ),
-                ),
+        evidence: list[Evidence] = []
+        for evidence_id in sorted(evidence_ids, key=str):
+            answer = answer_by_evidence.get(evidence_id)
+            source_id = (
+                source_by_evidence[evidence_id]
+                if evidence_id in source_by_evidence
+                else answer.id
+                if answer is not None
+                else evidence_id
             )
-            for evidence_id in sorted(evidence_ids, key=str)
-        )
+            source_type = (
+                "application_reference"
+                if evidence_id in source_by_evidence
+                else "clarification_answer"
+                if answer is not None
+                else "supplied_information"
+            )
+            metadata = {"assessment_id": str(assessment_id)}
+            if answer is not None:
+                metadata.update(
+                    requirement_id=str(answer.requirement_id),
+                    question_id=str(answer.question_id),
+                    validation_status=answer.status.value,
+                )
+            evidence.append(
+                Evidence(
+                    id=evidence_id,
+                    evidence_type=EvidenceType.STATE,
+                    context=context,
+                    source=SourceReference(source_id=source_id, source_type=source_type),
+                    metadata=metadata,
+                )
+            )
         decision_id = uuid5(assessment_id, f"decision:{step}:{action}")
         decision = XAIDecision(
             id=decision_id,
@@ -236,16 +276,85 @@ class AGXAIAudit:
                 "blocking_count": sum(requirement.blocking for requirement in requirements),
             },
         )
-        links = tuple(
-            ProvenanceLink(
-                id=uuid5(assessment_id, f"link:{evidence_id}:{decision_id}"),
-                source_id=evidence_id,
-                target_id=decision_id,
-                relation="considered",
-                context=context,
+        links: list[ProvenanceLink] = []
+
+        def link(source_id: UUID, target_id: UUID, relation: str) -> None:
+            links.append(
+                ProvenanceLink(
+                    id=uuid5(assessment_id, f"link:{source_id}:{target_id}:{relation}"),
+                    source_id=source_id,
+                    target_id=target_id,
+                    relation=relation,
+                    context=context,
+                )
             )
-            for evidence_id in sorted(evidence_ids, key=str)
-        )
+
+        for evidence_id in sorted(evidence_ids, key=str):
+            link(evidence_id, decision_id, "considered")
+        requirement_decisions: list[XAIDecision] = []
+        decision_by_requirement: dict[UUID, UUID] = {}
+        previous = previous_requirement_decisions or {}
+        for requirement in requirements:
+            requirement_decision_id = uuid5(
+                assessment_id, f"requirement-decision:{step}:{action}:{requirement.id}"
+            )
+            decision_by_requirement[requirement.id] = requirement_decision_id
+            inactive = requirement.lifecycle.value in {"superseded", "retired"}
+            outcome = (
+                "inactive" if inactive else "block" if requirement.blocking else "non_blocking"
+            )
+            rationale = (
+                f"{requirement.classification.value} requirement is {requirement.status.value}; "
+                f"policy outcome is {outcome}."
+            )
+            latest = next(
+                (
+                    item
+                    for item in reversed(decisions)
+                    if item.id == uuid5(assessment_id, f"necessity:{step}:{requirement.id}")
+                ),
+                None,
+            )
+            requirement_decisions.append(
+                XAIDecision(
+                    id=requirement_decision_id,
+                    context=context,
+                    decision_type=DecisionType.CUSTOM,
+                    selected_action=outcome,
+                    evidence_ids=requirement.source_evidence_ids,
+                    factors=(
+                        DecisionFactor(
+                            name="readiness_policy",
+                            value=rationale,
+                            evidence_ids=requirement.source_evidence_ids,
+                        ),
+                    ),
+                    metadata={
+                        "assessment_id": str(assessment_id),
+                        "requirement_id": str(requirement.id),
+                        "classification": requirement.classification.value,
+                        "status": requirement.status.value,
+                        "lifecycle": requirement.lifecycle.value,
+                        "blocking": requirement.blocking,
+                        "necessity": latest.action.value
+                        if latest is not None
+                        else "must_block"
+                        if requirement.blocking
+                        else "not_needed",
+                        "step": step,
+                    },
+                )
+            )
+            link(requirement.id, requirement_decision_id, "assessed_requirement")
+            for evidence_id in requirement.source_evidence_ids:
+                link(evidence_id, requirement_decision_id, "supported_by")
+            for ancestor in (requirement.id, *requirement.parent_ids):
+                prior = previous.get(ancestor)
+                if prior is not None and prior != requirement_decision_id:
+                    link(prior, requirement_decision_id, "reassessed_from")
+            link(requirement_decision_id, decision_id, "aggregated")
+        if previous_aggregate_id is not None and previous_aggregate_id != decision_id:
+            link(previous_aggregate_id, decision_id, "reassessed_from")
         events: list[CanonicalEvent] = [
             ExecutionStartedEvent(
                 id=uuid5(run_id, "execution.started"),
@@ -254,7 +363,81 @@ class AGXAIAudit:
                 sequence=0,
             )
         ]
+        sequence = previous_sequence
+        recorded = set(audited_interaction_ids)
+        for answer in answers:
+            event_id = uuid5(answer.id, f"validation:{answer.status.value}")
+            if event_id in recorded:
+                continue
+            sequence += 1
+            interaction = HumanInteraction(
+                id=uuid5(event_id, "interaction"),
+                context=context,
+                interaction_type=HumanInteractionType.RESUME,
+                request_reference=str(answer.question_id),
+                response_reference=str(answer.id),
+                metadata={
+                    "assessment_id": str(assessment_id),
+                    "requirement_id": str(answer.requirement_id),
+                    "validation_status": answer.status.value,
+                },
+            )
+            events.append(
+                InterruptEvent(
+                    id=event_id, context=context, sequence=sequence, interaction=interaction
+                )
+            )
+            link(answer.question_id, event_id, "answered")
+            link(event_id, uuid5(assessment_id, f"answer-evidence:{answer.id}"), "recorded_answer")
+        for rejected_step in rejected_response_steps:
+            event_id = uuid5(assessment_id, f"invalid-response:{rejected_step}")
+            if event_id in recorded:
+                continue
+            sequence += 1
+            interaction = HumanInteraction(
+                id=uuid5(event_id, "interaction"),
+                context=context,
+                interaction_type=HumanInteractionType.RESUME,
+                metadata={
+                    "assessment_id": str(assessment_id),
+                    "validation_status": "invalid",
+                    "step": rejected_step,
+                },
+            )
+            events.append(
+                InterruptEvent(
+                    id=event_id, context=context, sequence=sequence, interaction=interaction
+                )
+            )
+        for question in questions:
+            event_id = uuid5(question.id, "question-created")
+            if event_id in recorded:
+                continue
+            sequence += 1
+            interaction = HumanInteraction(
+                id=uuid5(event_id, "interaction"),
+                context=context,
+                interaction_type=HumanInteractionType.INTERRUPT,
+                request_reference=str(question.id),
+                metadata={
+                    "assessment_id": str(assessment_id),
+                    "requirement_ids": [str(item) for item in question.requirement_ids],
+                },
+            )
+            events.append(
+                InterruptEvent(
+                    id=event_id, context=context, sequence=sequence, interaction=interaction
+                )
+            )
+            for requirement_id in question.requirement_ids:
+                try:
+                    requirement_decision = decision_by_requirement[requirement_id]
+                except KeyError as exc:
+                    raise ProvenanceError("question references an unknown requirement") from exc
+                link(requirement_decision, question.id, "clarified_by")
+            link(question.id, event_id, "recorded_question")
         if terminal:
+            sequence += 1
             event_id = uuid5(run_id, f"execution.finished:{step}:{action}")
             if status in {ExecutionStatus.FAILED, ExecutionStatus.CANCELLED}:
                 error = ExceptionEvent(
@@ -269,18 +452,19 @@ class AGXAIAudit:
                 )
                 events.append(
                     ExecutionFailedEvent(
-                        id=event_id, context=context, sequence=step * 2 + 1, error=error
+                        id=event_id, context=context, sequence=sequence, error=error
                     )
                 )
             else:
                 events.append(
-                    ExecutionCompletedEvent(id=event_id, context=context, sequence=step * 2 + 1)
+                    ExecutionCompletedEvent(id=event_id, context=context, sequence=sequence)
                 )
         return AuditIntent(
             execution=execution,
-            evidence=evidence,
+            evidence=tuple(evidence),
             decision=decision,
-            links=links,
+            requirement_decisions=tuple(requirement_decisions),
+            links=tuple(links),
             events=tuple(events),
         )
 
@@ -298,19 +482,26 @@ class AGXAIAudit:
             or context.thread_id != scope.session_id
             or any(
                 item.context != context
-                for item in (*intent.evidence, intent.decision, *intent.links, *intent.events)
+                for item in (
+                    *intent.evidence,
+                    intent.decision,
+                    *intent.requirement_decisions,
+                    *intent.links,
+                    *intent.events,
+                )
             )
         ):
             raise ProvenanceError("audit intent does not match the session scope")
         try:
-            run = Run(intent.execution)
             async with asyncio.timeout(self.operation_timeout):
                 await self.store.write(intent.execution)
                 for event in intent.events:
                     await self.store.write(event)
                 for evidence in intent.evidence:
-                    await self.runtime.record_artifact(evidence, run=run)
-                await self.runtime.record_artifact(intent.decision, run=run)
+                    await self.archive.record(evidence)
+                for requirement_decision in intent.requirement_decisions:
+                    await self.archive.record(requirement_decision)
+                await self.archive.record(intent.decision)
                 for link in intent.links:
                     await self.store.write(link)
         except Exception as exc:
@@ -328,6 +519,93 @@ class AGXAIAudit:
                     ),
                 )
         return ()
+
+    async def verify(
+        self,
+        *,
+        scope: SessionScope,
+        run_id: UUID,
+        assessment_id: UUID,
+        evidence_ids: Sequence[UUID],
+        decision_ids: Sequence[UUID],
+        link_ids: Sequence[UUID],
+        interaction_ids: Collection[UUID],
+        terminal_action: str | None,
+    ) -> None:
+        """Verify restored references against the scoped AGXAI stores."""
+        if not evidence_ids or not decision_ids or not link_ids:
+            raise ProvenanceError("saved assessment has incomplete provenance references")
+        semantic_ids = (*evidence_ids, *decision_ids)
+        record_ids = (uuid5(run_id, "execution"), *link_ids, *interaction_ids)
+        if len(set(semantic_ids)) != len(semantic_ids) or len(set(record_ids)) != len(record_ids):
+            raise ProvenanceError("saved assessment has ambiguous provenance references")
+        context = ExecutionContext(
+            application_id=scope.application_id,
+            tenant_id=scope.tenant_id,
+            graph_id="sufficiency-engine",
+            run_id=run_id,
+            thread_id=scope.session_id,
+        )
+        semantic: dict[UUID, type[Evidence | XAIDecision]] = {
+            **dict.fromkeys(evidence_ids, Evidence),
+            **dict.fromkeys(decision_ids, XAIDecision),
+        }
+        records: dict[UUID, type[Execution | ProvenanceLink | InterruptEvent]] = {
+            uuid5(run_id, "execution"): Execution,
+            **dict.fromkeys(link_ids, ProvenanceLink),
+            **dict.fromkeys(interaction_ids, InterruptEvent),
+        }
+        try:
+            async with asyncio.timeout(self.operation_timeout):
+                seen: set[UUID] = set()
+                for artifact in await self.archive.list_run(context=context):
+                    expected = semantic.get(artifact.id)
+                    if expected is None:
+                        if artifact.id in seen:
+                            raise ProvenanceError("saved assessment provenance is ambiguous")
+                        continue
+                    if (
+                        not isinstance(artifact, expected)
+                        or artifact.context != context
+                        or artifact.metadata.get("assessment_id") != str(assessment_id)
+                        or (
+                            terminal_action is not None
+                            and artifact.id == decision_ids[-1]
+                            and (
+                                not isinstance(artifact, XAIDecision)
+                                or artifact.selected_action != terminal_action
+                            )
+                        )
+                    ):
+                        raise ProvenanceError("saved assessment provenance does not match")
+                    seen.add(artifact.id)
+                    del semantic[artifact.id]
+                offset = 0
+                while True:
+                    count = 0
+                    query = StoreFilter(
+                        application_id=scope.application_id,
+                        tenant_id=scope.tenant_id,
+                        run_id=run_id,
+                        limit=128,
+                        offset=offset,
+                    )
+                    async for record in self.store.query(query):
+                        count += 1
+                        expected = records.get(record.id)
+                        if expected is not None:
+                            if not isinstance(record, expected) or record.context != context:
+                                raise ProvenanceError("saved assessment provenance does not match")
+                            del records[record.id]
+                    if not records or count < 128:
+                        break
+                    offset += count
+                if semantic or records:
+                    raise ProvenanceError("saved assessment provenance is missing")
+        except ProvenanceError:
+            raise
+        except Exception as exc:
+            raise ProvenanceError("required AGXAI provenance verification failed") from exc
 
     async def delete_run(self, context: ExecutionContext) -> None:
         """Delete both AGXAI store and archive records for one run."""

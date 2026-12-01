@@ -18,8 +18,10 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         python: ["3.12", "3.13", "3.14", "3.15"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
         with:
           python-version: ${{ matrix.python }}
       - run: uv sync --locked --extra langgraph --extra observability --group local-integration
@@ -29,8 +31,10 @@ jobs:
     name: Lint, types, docs, and package build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
         with:
           python-version: "3.13"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -64,14 +68,16 @@ jobs:
           --health-cmd "pg_isready -U sufficiency_test -d sufficiency_test"
           --health-interval 5s --health-timeout 5s --health-retries 12
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: smuniharish/agxai
           ref: 1cf60e96c4c804a964a9a164128ca0830cfe236d
           path: .ci/agxai
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
         with:
           python-version: "3.13"
       - run: uv sync --locked --extra langgraph --group local-integration
@@ -92,9 +98,11 @@ jobs:
       - if: env.SUFFICIENCY_TEST_LLM_API_KEY == ''
         run: echo "::notice::Live model secrets are not configured; skipping live checks."
       - if: env.SUFFICIENCY_TEST_LLM_API_KEY != ''
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - if: env.SUFFICIENCY_TEST_LLM_API_KEY != ''
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
         with:
           python-version: "3.13"
       - if: env.SUFFICIENCY_TEST_LLM_API_KEY != ''

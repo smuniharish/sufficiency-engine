@@ -32,7 +32,7 @@ as described in the recovery guide.
 ## Versioning
 
 The stored envelope has `version=1`, and the assessment state has
-`schema_version=1`. A resume with an unknown version is rejected before any
+`schema_version=2`. A resume with an unknown version is rejected before any
 model call or write. See [Compatibility](../project/compatibility.md).
 
 ## Failure scenarios

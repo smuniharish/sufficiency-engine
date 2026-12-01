@@ -12,11 +12,11 @@ description: >-
   sufficiency-engine-extend for extension contracts.
 license: Apache-2.0
 compatibility: >-
-  Python 3.12+. Requires sufficiency-engine 1.x and its mandatory AGXAI
+  Python 3.12+. Requires sufficiency-engine 2.x and its mandatory AGXAI
   dependency. LangGraph integration requires the langgraph extra. The setup
   script is offline and imports LangGraph only with --langgraph.
 metadata:
-  version: "1.0.2"
+  version: "2.0.0"
 ---
 
 # Integrate task readiness
@@ -34,7 +34,7 @@ discovery is complete or that execution is authorized.
 2. Supply `model_call(messages)` to `SufficiencyEngine`. Return schema-valid
    JSON data or text; the engine builds the prompt. Async callbacks are
    awaited; sync callbacks run in worker threads.
-3. Call `await engine.execute(input=task)` once at the application's explicit
+3. Call `await engine.execute(AssessmentRequest(task=task))` once at the application's explicit
    task-entry boundary, before the supervisor or workers. Never install
    automatic assessment hooks around ordinary model calls or tools.
 4. Provide `interrupt_call(payload)` when the host can collect answers and
@@ -54,7 +54,7 @@ discovery is complete or that execution is authorized.
 ## Preview without asking
 
 When the application only wants to show missing required and useful optional
-questions, call `await engine.execute(input=task, preview_only=True)`. It returns
+questions, call `await engine.execute(AssessmentRequest(task=task, preview_only=True))`. It returns
 the same `AssessmentResult`: render each question's `text` and `reason`, and
 explain that `required=True` remains blocking if unanswered while `False` does
 not block readiness. Effective policy determines this flag, including optional

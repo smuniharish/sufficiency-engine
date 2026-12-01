@@ -127,12 +127,17 @@ async def check_archive(archive: SemanticArchiveABC, scope: SessionScope) -> lis
         await audit.commit(intent, scope=scope)
         after = await archive.list_run(context=context)
         require({item.id for item in before} == {item.id for item in after}, "idempotent replay")
-        require(len(after) == len(intent.evidence) + 1, "semantic artifact retention")
+        require(
+            len(after) == len(intent.evidence) + len(intent.requirement_decisions) + 1,
+            "semantic artifact retention",
+        )
         evidence = await archive.get(intent.evidence[0].id, context=context)
         require(evidence is not None, "artifact lookup")
         if evidence is None:
             raise AssertionError("evidence was not retained")
-        evidence.metadata["mutated"] = True
+        setter = getattr(evidence.metadata, "__setitem__", None)
+        if setter is not None:
+            setter("mutated", True)
         again = await archive.get(intent.evidence[0].id, context=context)
         require(again is not None and "mutated" not in again.metadata, "archive copy isolation")
         for field, value in (

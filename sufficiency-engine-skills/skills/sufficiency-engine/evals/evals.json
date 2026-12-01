@@ -9,7 +9,7 @@
         "files/deploy_assistant/app.py"
       ],
       "assertions": [
-        "Uses await engine.execute(input=task) at task entry",
+        "Uses await engine.execute(AssessmentRequest(task=task)) at task entry",
         "Preserves required blockers and does not fabricate answers",
         "Explains sync callback execution and notification idempotency"
       ]

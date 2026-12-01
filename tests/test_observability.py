@@ -6,7 +6,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
 
-from sufficiency_engine import AGXAIAudit, SufficiencyEngine
+from sufficiency_engine import AGXAIAudit, AssessmentRequest, SufficiencyEngine
 from sufficiency_engine.exceptions import TransientModelError
 from sufficiency_engine.integrations.opentelemetry import OpenTelemetryObserver
 from sufficiency_engine.provenance import InMemorySemanticArchive
@@ -44,7 +44,9 @@ async def test_real_otel_spans_metrics_agxai_events_and_sanitized_correlation():
     engine = SufficiencyEngine(model_call=model, audit=audit, telemetry_call=observer.observe)
     tracer = tracer_provider.get_tracer("test-host")
     with tracer.start_as_current_span("host-task"):
-        result = await engine.execute(input="Deploy Linux; token: veryprivate-secret")
+        result = await engine.execute(
+            AssessmentRequest(task="Deploy Linux; token: veryprivate-secret")
+        )
     assert result.sufficient
     spans = exporter.get_finished_spans()
     names = {span.name for span in spans}
@@ -116,7 +118,7 @@ async def test_optional_telemetry_failure_is_a_warning_and_does_not_invalidate_a
         model_call=model,
         telemetry_call=broken_telemetry,
         audit=AGXAIAudit(observer=FailingObserver()),
-    ).execute(input="Linux")
+    ).execute(AssessmentRequest(task="Linux"))
     assert result.sufficient
     assert result.provenance is not None
     assert any(warning.code == "telemetry_error" for warning in result.warnings)
@@ -154,7 +156,7 @@ async def test_failed_provenance_marks_error_spans_and_counts_audit_failures():
         model_call=model,
         telemetry_call=observer.observe,
         audit=AGXAIAudit(archive=FlakyArchive()),
-    ).execute(input="Linux")
+    ).execute(AssessmentRequest(task="Linux"))
     assert result.status.value == "failed"
     assert result.errors[-1].code == "provenance_error"
     spans = {span.name: span for span in exporter.get_finished_spans()}

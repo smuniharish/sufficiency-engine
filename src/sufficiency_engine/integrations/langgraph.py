@@ -3,30 +3,246 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
+from contextvars import ContextVar
+from typing import TypedDict
 from uuid import UUID, uuid4
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import interrupt
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+from langgraph.types import Command, Interrupt, interrupt
+from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from .._state import AssessmentState
 from ..engine import SufficiencyEngine
 from ..exceptions import ClarificationError, ConfigurationError, ProvenanceError, SufficiencyError
-from ..models import AssessmentStatus, Diagnostic, InteractionResponse
+from ..models import AssessmentRequest, AssessmentStatus, Diagnostic, InteractionResponse
+
+_embedded_call: ContextVar[bool] = ContextVar("sufficiency_embedded_graph_call", default=False)
+
+
+class AssessmentGraphInput(BaseModel):
+    """Untrusted task-entry fields supplied by the host graph."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    task: str
+    session_id: str | None = None
+    source_references: tuple[UUID, ...] | None = None
+
+
+class AssessmentGraphOutput(BaseModel):
+    """Readiness output returned to the host graph."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    readiness: dict[str, JsonValue] | None = None
 
 
 class AssessmentGraphState(BaseModel):
-    """Input and output shared by the assessment subgraph and its host."""
+    """Internal state restored only from the host's trusted checkpoint."""
 
     model_config = ConfigDict(extra="forbid")
 
     task: str
     session_id: str | None = None
-    source_references: list[str] = Field(default_factory=list)
+    source_references: list[str] | None = None
     assessment: dict[str, JsonValue] | None = None
     response: JsonValue = None
     readiness: dict[str, JsonValue] | None = None
+
+
+class _GraphResult(TypedDict, total=False):
+    readiness: dict[str, JsonValue] | None
+    __interrupt__: tuple[Interrupt, ...]
+
+
+def _source_references(values: list[str] | tuple[str, ...]) -> tuple[UUID, ...]:
+    try:
+        return tuple(UUID(item) for item in values)
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError("source references must be UUIDs") from exc
+
+
+def _restore_assessment(
+    engine: SufficiencyEngine,
+    saved: object,
+    *,
+    task: str | None,
+    session_id: str | None,
+    source_references: list[str] | None,
+) -> AssessmentState:
+    try:
+        assessment = AssessmentState.model_validate(saved)
+    except ValidationError as exc:
+        raise ConfigurationError("checkpointed assessment state is invalid") from exc
+    engine._validate_task(assessment.task)
+    engine._validate_source_references(assessment.source_references)
+    expected_scope = engine._scope(
+        assessment.scope.session_id if session_id is None else session_id
+    )
+    if assessment.scope != expected_scope:
+        raise ConfigurationError("checkpointed session scope does not match assessment")
+    if task != assessment.task:
+        raise ConfigurationError("checkpointed task does not match assessment")
+    if source_references is not None:
+        references = _source_references(source_references)
+        engine._validate_source_references(references)
+        if references != assessment.source_references:
+            raise ConfigurationError("checkpointed source references do not match assessment")
+    return assessment
+
+
+class _AssessmentGraph:
+    """Guard a compiled graph before LangGraph can apply external updates."""
+
+    def __init__(self, graph, engine: SufficiencyEngine) -> None:
+        self._graph = graph
+        self._engine = engine
+
+    def _input(self, value):
+        if isinstance(value, Command):
+            if value.update is not None or value.goto or value.graph is not None:
+                raise ConfigurationError("graph resume may not update or redirect state")
+            return value
+        if isinstance(value, BaseModel):
+            fields = {
+                name: getattr(value, name, None)
+                for name in (
+                    "task",
+                    "session_id",
+                    "source_references",
+                    "assessment",
+                    "response",
+                    "readiness",
+                )
+            }
+        elif isinstance(value, Mapping):
+            fields = dict(value)
+        else:
+            raise ConfigurationError("graph input must be a task-entry mapping")
+        if any(fields.get(name) is not None for name in ("assessment", "response", "readiness")):
+            raise ConfigurationError("external assessment, response, or readiness is not trusted")
+        try:
+            entry = AssessmentGraphInput.model_validate(
+                {
+                    name: fields[name]
+                    for name in ("task", "session_id", "source_references")
+                    if name in fields
+                }
+            )
+            request = AssessmentRequest(
+                task=entry.task,
+                session_id=entry.session_id,
+                source_references=entry.source_references,
+            )
+        except ValidationError as exc:
+            raise ConfigurationError("invalid graph task-entry input") from exc
+        return request.model_dump(mode="json", include={"task", "session_id", "source_references"})
+
+    def _check_checkpoint(self, value, snapshot) -> AssessmentState | None:
+        saved = snapshot.values.get("assessment")
+        if saved is None:
+            return None
+        assessment = _restore_assessment(
+            self._engine,
+            saved,
+            task=snapshot.values.get("task"),
+            session_id=snapshot.values.get("session_id"),
+            source_references=snapshot.values.get("source_references"),
+        )
+        if isinstance(value, Mapping):
+            if value["task"] != assessment.task:
+                raise ConfigurationError("checkpointed task does not match")
+            if (
+                value["session_id"] is not None
+                and value["session_id"] != assessment.scope.session_id
+            ):
+                raise ConfigurationError("checkpointed session does not match")
+            references = value["source_references"]
+            if (
+                references is not None
+                and tuple(UUID(item) for item in references) != assessment.source_references
+            ):
+                raise ConfigurationError("checkpointed source references do not match")
+        return assessment
+
+    def _snapshot(self, config):
+        try:
+            return self._graph.get_state(config)
+        except ValueError as exc:
+            if self._graph.checkpointer is None and str(exc) == "No checkpointer set":
+                return None
+            raise
+
+    async def _asnapshot(self, config):
+        try:
+            return await self._graph.aget_state(config)
+        except ValueError as exc:
+            if self._graph.checkpointer is None and str(exc) == "No checkpointer set":
+                return None
+            raise
+
+    def invoke(self, value, config=None, **kwargs):
+        value = self._input(value)
+        snapshot = self._snapshot(config)
+        if snapshot is not None:
+            self._check_checkpoint(value, snapshot)
+        return self._graph.invoke(value, config, **kwargs)
+
+    async def ainvoke(self, value, config=None, **kwargs) -> _GraphResult:
+        value = self._input(value)
+        snapshot = await self._asnapshot(config)
+        if snapshot is not None:
+            assessment = self._check_checkpoint(value, snapshot)
+            if assessment is not None:
+                try:
+                    await self._engine._verify_restored_audit(assessment)
+                except ProvenanceError:
+                    if self._graph.checkpointer is None or _embedded_call.get():
+                        raise
+                    return {
+                        "readiness": self._engine._failed_result(
+                            assessment,
+                            "provenance_error",
+                            "Required checkpointed provenance could not be verified.",
+                            retryable=True,
+                        ).model_dump(mode="json")
+                    }
+        return await self._graph.ainvoke(value, config, **kwargs)
+
+    def stream(self, value, config=None, **kwargs):
+        value = self._input(value)
+        snapshot = self._snapshot(config)
+        if snapshot is not None:
+            self._check_checkpoint(value, snapshot)
+        return self._graph.stream(value, config, **kwargs)
+
+    async def astream(self, value, config=None, **kwargs):
+        value = self._input(value)
+        snapshot = await self._asnapshot(config)
+        if snapshot is not None:
+            assessment = self._check_checkpoint(value, snapshot)
+            if assessment is not None:
+                await self._engine._verify_restored_audit(assessment)
+        async for item in self._graph.astream(value, config, **kwargs):
+            yield item
+
+    async def __call__(self, value, config):
+        token = _embedded_call.set(True)
+        try:
+            return await self.ainvoke(value, config)
+        finally:
+            _embedded_call.reset(token)
+
+    def get_state(self, config, **kwargs):
+        return self._graph.get_state(config, **kwargs)
+
+    async def aget_state(self, config, **kwargs):
+        return await self._graph.aget_state(config, **kwargs)
+
+    def get_graph(self, **kwargs):
+        return self._graph.get_graph(**kwargs)
 
 
 def build_assessment_graph(
@@ -52,20 +268,18 @@ def build_assessment_graph(
             raise ConfigurationError("graph state must include a task")
         saved = state.assessment
         if saved is None:
-            scope = engine._scope(state.session_id or uuid4().hex)
-            try:
-                references = tuple(UUID(item) for item in state.source_references)
-            except ValueError as exc:
-                raise ConfigurationError("source references must be UUIDs") from exc
+            scope = engine._scope(uuid4().hex if state.session_id is None else state.session_id)
+            references = _source_references(state.source_references or ())
             assessment = engine._new_state(task, scope, references)
         else:
-            try:
-                assessment = AssessmentState.model_validate(saved)
-            except ValidationError as exc:
-                raise ConfigurationError("graph assessment state is invalid") from exc
-            expected_scope = engine._scope(state.session_id or assessment.scope.session_id)
-            if assessment.scope != expected_scope or assessment.task != task:
-                raise ConfigurationError("graph assessment does not match task or session scope")
+            assessment = _restore_assessment(
+                engine,
+                saved,
+                task=task,
+                session_id=state.session_id,
+                source_references=state.source_references,
+            )
+            await engine._verify_restored_audit(assessment)
         if assessment.phase == "discover" and assessment.pending_audit is None:
             try:
                 await engine._discover_and_plan(assessment)
@@ -86,6 +300,8 @@ def build_assessment_graph(
             try:
                 await engine._commit_audit(assessment)
             except ProvenanceError:
+                if checkpointer is None or _embedded_call.get():
+                    raise
                 failed = engine._failed_result(
                     assessment,
                     "provenance_error",
@@ -113,6 +329,7 @@ def build_assessment_graph(
 
     async def apply_response(state: AssessmentGraphState) -> dict[str, JsonValue]:
         assessment = AssessmentState.model_validate(state.assessment)
+        await engine._verify_restored_audit(assessment)
         try:
             started = time.perf_counter()
             response = InteractionResponse.model_validate(state.response)
@@ -125,9 +342,15 @@ def build_assessment_graph(
             )
         except (ValidationError, ClarificationError):
             engine._reject_response(assessment)
+            if assessment.phase != "finished":
+                engine._prepare_audit(assessment, "pending", terminal=False)
         return {"assessment": assessment.model_dump(mode="json"), "response": None}
 
-    builder = StateGraph(AssessmentGraphState)
+    builder = StateGraph(
+        AssessmentGraphState,
+        input_schema=AssessmentGraphInput,
+        output_schema=AssessmentGraphOutput,
+    )
     builder.add_node("prepare", prepare)
     builder.add_node("audit", audit)
     builder.add_node("interrupt", interrupt_node)
@@ -137,4 +360,5 @@ def build_assessment_graph(
     builder.add_conditional_edges("audit", route, {"done": END, "interrupt": "interrupt"})
     builder.add_edge("interrupt", "apply_response")
     builder.add_edge("apply_response", "prepare")
-    return builder.compile(checkpointer=checkpointer, name="sufficiency_assessment")
+    graph = builder.compile(checkpointer=checkpointer, name="sufficiency_assessment")
+    return _AssessmentGraph(graph, engine)

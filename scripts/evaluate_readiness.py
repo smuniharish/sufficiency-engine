@@ -12,7 +12,7 @@ from typing import TypedDict
 from _factories import load_callable
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
-from sufficiency_engine import SufficiencyEngine
+from sufficiency_engine import AssessmentRequest, EngineConfig, SufficiencyEngine
 
 
 class Case(BaseModel):
@@ -45,8 +45,10 @@ async def evaluate(path: Path, callback: Callable[..., object] | None) -> dict[s
 
         result = await SufficiencyEngine(
             model_call=callback if callback is not None else fixture_callback,
-            max_model_retries=0,
-        ).execute(input=case.input)
+            config=EngineConfig(
+                max_model_retries=0,
+            ),
+        ).execute(AssessmentRequest(task=case.input))
         results.append(
             {
                 "id": case.id,

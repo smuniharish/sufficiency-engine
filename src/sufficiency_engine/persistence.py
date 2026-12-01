@@ -14,6 +14,10 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from .exceptions import SerializationError, SessionConflictError
 
+_OpaqueIdentifier = Annotated[
+    str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.-]+$")
+]
+
 
 class SessionScope(BaseModel):
     """Trusted application and tenant scope plus an opaque session identifier.
@@ -24,11 +28,9 @@ class SessionScope(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    application_id: Annotated[
-        str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.-]+$")
-    ]
-    tenant_id: Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.-]+$")]
-    session_id: Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.-]+$")]
+    application_id: _OpaqueIdentifier
+    tenant_id: _OpaqueIdentifier
+    session_id: _OpaqueIdentifier
 
 
 class SessionClaim(BaseModel):

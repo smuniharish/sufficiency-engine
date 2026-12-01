@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from sufficiency_engine import AssessmentRequest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from _live import live_model_call, live_settings, scripted_answerer  # noqa: E402
@@ -38,7 +40,7 @@ def model_call():
 
 async def test_complete_task_is_sufficient_and_audited(model_call):
     result = await SufficiencyEngine(model_call=model_call).execute(
-        input="Translate the sentence 'Good morning' into French."
+        AssessmentRequest(task="Translate the sentence 'Good morning' into French.")
     )
 
     assert result.status is AssessmentStatus.SUFFICIENT
@@ -47,8 +49,21 @@ async def test_complete_task_is_sufficient_and_audited(model_call):
     assert result.provenance is not None and result.provenance.decision_ids
 
 
+async def test_complete_code_task_accepts_model_evidence(model_call):
+    result = await SufficiencyEngine(model_call=model_call).execute(
+        AssessmentRequest(
+            task="Write a Python function that returns the sum of a list of integers."
+        )
+    )
+
+    assert result.status is AssessmentStatus.SUFFICIENT, result.errors
+    assert result.provenance is not None and result.provenance.decision_ids
+
+
 async def test_missing_information_blocks_readiness(model_call):
-    result = await SufficiencyEngine(model_call=model_call).execute(input="Book a flight for me.")
+    result = await SufficiencyEngine(model_call=model_call).execute(
+        AssessmentRequest(task="Book a flight for me.")
+    )
 
     assert result.status is AssessmentStatus.INSUFFICIENT
     assert not result.sufficient
@@ -56,13 +71,37 @@ async def test_missing_information_blocks_readiness(model_call):
     assert result.questions
 
 
+async def test_missing_computation_input_blocks_readiness(model_call):
+    result = await SufficiencyEngine(model_call=model_call).execute(
+        AssessmentRequest(task="Calculate the sum of my list of integers.")
+    )
+
+    assert result.status is AssessmentStatus.INSUFFICIENT, result.errors
+    assert result.blocking_requirements
+
+
 async def test_clarification_answer_resolves_the_task(model_call):
     asked: list[str] = []
     result = await SufficiencyEngine(
         model_call=model_call, interrupt_call=scripted_answerer("French", asked)
-    ).execute(input="Translate the sentence 'Good morning' into the language my customer speaks.")
+    ).execute(
+        AssessmentRequest(
+            task="Translate the sentence 'Good morning' into the language my customer speaks."
+        )
+    )
 
     assert asked
     assert result.sufficient
     assert result.iteration_count >= 1
+    assert result.answers
+
+
+async def test_season_answer_resolves_the_task(model_call):
+    asked: list[str] = []
+    result = await SufficiencyEngine(
+        model_call=model_call, interrupt_call=scripted_answerer("Autumn", asked)
+    ).execute(AssessmentRequest(task="Write a haiku about my favourite season."))
+
+    assert asked
+    assert result.status is AssessmentStatus.SUFFICIENT, result.errors
     assert result.answers

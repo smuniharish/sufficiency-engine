@@ -101,6 +101,20 @@ def test_unrelated_optional_and_retired_requirements_do_not_block():
     assert not any(item.blocking for item in apply_blocking_policy([optional, retired]))
 
 
+def test_optional_contradiction_and_its_prerequisites_are_blocking():
+    dependency = requirement("dependency", classification=RequirementClassification.OPTIONAL)
+    optional = requirement(
+        "optional",
+        classification=RequirementClassification.OPTIONAL,
+        status=RequirementStatus.AVAILABLE,
+        dependencies=(dependency.id,),
+    )
+    result = apply_blocking_policy([optional, dependency], unresolved_contradictions={optional.id})
+    assert all(item.blocking for item in result)
+    with pytest.raises(DependencyError, match="unknown requirement"):
+        apply_blocking_policy([optional, dependency], unresolved_contradictions={uuid4()})
+
+
 def test_diamond_dependencies_are_not_cycles():
     leaf = requirement("leaf")
     left = requirement("left", dependencies=(leaf.id,))

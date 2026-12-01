@@ -166,7 +166,8 @@ async def main(args):
             if args.phase == "prepare":
                 result = await graph.ainvoke({"task": "Deploy", "session_id": "recovery"}, config)
                 payload = result["__interrupt__"][0].value
-                state = AssessmentState.model_validate(result["assessment"])
+                checkpoint = await graph.aget_state(config)
+                state = AssessmentState.model_validate(checkpoint.values["assessment"])
                 question = payload["questions"][0]
                 print(
                     json.dumps(

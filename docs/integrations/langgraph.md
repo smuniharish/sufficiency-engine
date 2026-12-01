@@ -1,8 +1,8 @@
 # LangGraph
 
-`build_assessment_graph` returns a compiled LangGraph subgraph that assesses a
-task once, at task entry, and pauses with a LangGraph `interrupt` when it needs
-answers. Your graph routes on the result.
+`build_assessment_graph` returns a guarded LangGraph subgraph callable that
+assesses a task once, at task entry, and pauses with a LangGraph `interrupt`
+when it needs answers. Your graph routes on the result.
 
 ```bash
 pip install "sufficiency-engine[langgraph]"
@@ -12,9 +12,9 @@ pip install "sufficiency-engine[langgraph]"
 
 ## Add the subgraph
 
-Your graph state needs the subgraph's fields: `task`, `session_id`,
-`assessment`, `response`, and `readiness`. Optionally add `source_references`
-as a list of UUID strings.
+Your graph state supplies `task` and optionally `session_id` and
+`source_references` (UUID strings). It receives `readiness`; the internal
+assessment and answer state belongs only to the trusted checkpoint.
 
 ```python
 from langgraph.checkpoint.memory import InMemorySaver
@@ -29,8 +29,6 @@ from sufficiency_engine.integrations.langgraph import build_assessment_graph
 class HostState(BaseModel):
     task: str
     session_id: str
-    assessment: dict[str, JsonValue] | None = None
-    response: JsonValue = None
     readiness: dict[str, JsonValue] | None = None
 
 
@@ -84,11 +82,14 @@ second standalone session.
 - **Malformed response:** the response is rejected, one iteration is consumed,
   and the subgraph interrupts again with the same questions. When the budget
   runs out, the result is `iteration_limit_reached`.
-- **AGXAI outage:** `readiness` is a `failed` result with `provenance_error`,
-  and the audit intent stays in the `assessment` state. After the store
-  recovers, invoke the thread again with the same `task`, `session_id`, and
-  that `assessment`. The same records are retried, and the model is not called
-  again.
+- **AGXAI outage:** A standalone graph returns a `failed` readiness result with
+  `provenance_error`; its audit intent stays in the trusted checkpoint. After
+  the store recovers, invoke the thread again with the same `task`,
+  `session_id`, and any supplied source references. An embedded graph raises
+  `ProvenanceError` instead, so the parent remains retryable: retry the
+  interrupted resume command, or invoke the parent with `None` after an
+  initial node failure. Do not send the checkpointed assessment back as input.
+  The same records are retried without rediscovery.
 
 ## What to know
 
@@ -96,6 +97,23 @@ second standalone session.
   reassessment; assess a genuinely new task explicitly.
 - The host owns the checkpointer, its durability, concurrency, and deletion.
   `engine.delete_session` does not delete graph checkpoints.
+- The guarded assessment node is a callable wrapper, so a parent's LangGraph
+  `get_subgraphs()` may not discover it. Inspect the returned assessment
+  graph's `get_graph()` instead.
+- External `assessment`, `response`, or `readiness` values are rejected.
+  Resume with `Command(resume=...)` only; state updates and redirects in a
+  resume command are rejected by the subgraph boundary. The host must also
+  protect its own graph inputs, routing, and checkpointer from tampering.
+- Checkpoint restore checks the task, application/tenant scope, session, and
+  explicitly supplied source references. Omitted references retain their saved
+  value; an explicit empty collection must match an empty saved collection.
+- Saved provenance is verified against the actual scoped AGXAI records before
+  resume. A standalone `ainvoke` returns a retryable failed result without
+  consuming the resume command; an embedded graph or `astream` raises
+  `ProvenanceError` so the parent can retry. Repair the stores and retry.
+- Start a new independent task in a new graph thread or otherwise establish a
+  fresh task-entry checkpoint. The host supplies all relevant task information;
+  the subgraph does not inspect conversation messages or tool outputs.
 - Checkpoints contain the raw task and answers. Protect them like sessions.
 - Discovery runs inside a graph node. If the process stops during discovery,
   LangGraph re-runs the node and the model is called again.

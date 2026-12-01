@@ -48,7 +48,9 @@ contract checker.
 
 Session state contains the raw task and accepted answers. Protect it with
 access control, encryption, retention, and deletion policies appropriate for
-that data. The envelope has `version=1` and the assessment `schema_version=1`;
+that data. The envelope has `version=1` and the assessment `schema_version=2`;
+1.x assessment snapshots and graph checkpoints use a different schema and are
+not resumed by 2.0. Finish or retain them with a 1.x deployment before upgrading;
 an unknown version is rejected on resume, before any model call or write. See
 [Compatibility](../../project/compatibility.md) before upgrading with active
 sessions.

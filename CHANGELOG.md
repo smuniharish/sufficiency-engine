@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+- Require AGXAI 2.0.1, which marks failed startups as failed and persists
+  terminal executions before finalizing run state.
+
+## 2.0.0
+
+This is a breaking release. Finish or retain 1.x sessions with a 1.x deployment;
+2.0 does not resume their assessment snapshots or graph checkpoints.
+
+- Replace execution keyword arguments with the immutable `AssessmentRequest`
+  and configure policy and limits through `EngineConfig`.
+- Accept AGXAI 2.0, record requirement-level decisions and interaction
+  provenance, and retain stable, replayable audit identifiers.
+- Guard LangGraph task entry against caller-supplied internal state; resume only
+  from the host's trusted checkpoint.
+- Renew fenced persistence leases during long assessments and bound
+  outstanding synchronous callbacks.
+- Block unresolved contradictions regardless of requirement classification,
+  preserve dependencies until supersession, and close obsolete questions.
+- Upgrade runtime, optional, and development dependencies; use the OpenAI 3
+  HTTPX2 transport in the optional live example.
+
 ## 1.0.2
 
 - Add `execute(preview_only=True)` for audited, non-interactive readiness

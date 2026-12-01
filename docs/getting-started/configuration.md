@@ -1,21 +1,23 @@
 # Configuration
 
-All configuration is passed to the `SufficiencyEngine` constructor, in code.
-Every argument is keyword-only, and invalid values raise `ConfigurationError`
-immediately.
+Pass immutable policy and resource settings in `EngineConfig`. Invalid model
+values raise Pydantic `ValidationError`; invalid infrastructure dependencies
+raise `ConfigurationError`.
 
 ```python
-from sufficiency_engine import AGXAIAudit, Limits, SufficiencyEngine
+from sufficiency_engine import AGXAIAudit, EngineConfig, Limits, SufficiencyEngine
 
 engine = SufficiencyEngine(
     model_call=model_call,
     interrupt_call=interrupt_call,
     command_call=command_call,
-    max_iterations=5,
-    max_model_retries=2,
-    require_optional=False,
-    allow_assumptions=False,
-    limits=Limits(max_input_bytes=65_536),
+    config=EngineConfig(
+        max_iterations=5,
+        max_model_retries=2,
+        require_optional=False,
+        allow_assumptions=False,
+        limits=Limits(max_input_bytes=65_536),
+    ),
     persistence=persistence,
     audit=AGXAIAudit(store=store, archive=archive),
     application_id="deployments",
@@ -31,7 +33,7 @@ objects.
 | Argument | Default | Meaning |
 | --- | --- | --- |
 | `max_iterations` | `5` | Clarification, validation, and reassessment cycles. Initial discovery is not counted. Between 0 and 100. |
-| `max_model_retries` | `2` | Extra attempts after a model failure marked transient, or a timeout. Between 0 and 10. |
+| `max_model_retries` | `2` | Extra attempts after a model failure marked transient, or an async callback timeout. Between 0 and 10. |
 | `require_optional` | `False` | Make unresolved optional requirements block too. |
 | `allow_assumptions` | `False` | Allow low-risk, reversible assumptions that the host explicitly approves. |
 
@@ -43,6 +45,7 @@ reported as an error; data is never silently truncated.
 | Field | Default | Bounds |
 | --- | ---: | --- |
 | `max_input_bytes` | 65,536 | UTF-8 bytes of task text |
+| `max_prompt_bytes` | 1,048,576 | UTF-8 bytes of the JSON-serialized discovery messages, including task and history |
 | `max_requirements` | 256 | Requirements per assessment |
 | `max_dependency_edges` | 2,048 | Dependency edges across all requirements |
 | `max_questions` | 64 | Pending clarification questions |
@@ -70,5 +73,11 @@ does not survive a restart. Configure durable storage before production; see
 
 Async callbacks are awaited. Sync callbacks run in a worker thread so they
 never block the event loop. A timeout or cancellation cannot stop a sync
-callback that is already running, so configure idempotency and timeouts in the
-external systems it calls.
+callback that is already running. A synchronous model timeout is not retried
+automatically. At most 32 synchronous callbacks can remain outstanding across
+the process; exhaustion is reported explicitly. A slot remains occupied until
+the thread actually finishes, even after its caller times out or is cancelled.
+Configure idempotency and timeouts in external systems; a later independent
+invocation may still overlap the timed-out callback. A stuck worker may also
+delay interpreter shutdown; use process isolation when hard cancellation is
+required.

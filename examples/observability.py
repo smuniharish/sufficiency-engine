@@ -17,7 +17,7 @@ from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from prometheus_client import start_http_server
 
-from sufficiency_engine import AGXAIAudit, AssessmentStatus, SufficiencyEngine
+from sufficiency_engine import AGXAIAudit, AssessmentRequest, AssessmentStatus, SufficiencyEngine
 from sufficiency_engine.exceptions import TransientModelError
 from sufficiency_engine.integrations.opentelemetry import OpenTelemetryObserver
 from sufficiency_engine.provenance import InMemorySemanticArchive
@@ -67,11 +67,13 @@ async def assess(tracer_provider, meter_provider, role: str) -> None:
     engine = SufficiencyEngine(model_call=model, audit=audit, telemetry_call=observer.observe)
     source_id = uuid4()
     failed = await engine.execute(
-        input="Deploy on Linux.", session_id=f"telemetry-{role}", source_references=(source_id,)
+        AssessmentRequest(
+            task="Deploy on Linux.", session_id=f"telemetry-{role}", source_references=(source_id,)
+        )
     )
     assert failed.status is AssessmentStatus.FAILED
     recovered = await engine.execute(
-        input="Deploy on Linux.", session_id=failed.session_id, resume=True
+        AssessmentRequest(task="Deploy on Linux.", session_id=failed.session_id, resume=True)
     )
     assert recovered.sufficient and recovered.provenance is not None
     context = ExecutionContext(

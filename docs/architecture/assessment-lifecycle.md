@@ -34,8 +34,9 @@ them. A model proposal alone cannot make a task ready.
 
 - `max_iterations` bounds clarification rounds. Applied and malformed
   responses both consume the budget.
-- `max_model_retries` bounds retries after transient model errors and
-  timeouts.
+- `max_model_retries` bounds retries after transient model errors and async
+  timeouts. A synchronous timeout is not retried because its thread may still
+  be running.
 - Callbacks have configurable timeouts. Standalone persistence uses expiring
   claims to prevent concurrent work on the same session.
 

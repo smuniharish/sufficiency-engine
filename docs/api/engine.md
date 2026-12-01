@@ -7,19 +7,19 @@ decision through AGXAI. Settings are validated into an `EngineConfig`, and
 for every option.
 
 ```python
-from sufficiency_engine import Limits, SufficiencyEngine
+from sufficiency_engine import AssessmentRequest, EngineConfig, Limits, SufficiencyEngine
 
 engine = SufficiencyEngine(
     model_call=model_call,
     interrupt_call=ask_user,
-    max_iterations=3,
-    limits=Limits(max_questions=8),
+    config=EngineConfig(max_iterations=3, limits=Limits(max_questions=8)),
 )
-result = await engine.execute(input="Deploy the billing service.")
+result = await engine.execute(AssessmentRequest(task="Deploy the billing service."))
 ```
 
-For a non-interactive snapshot, use `await engine.execute(input=task,
-preview_only=True)`. It returns the same `AssessmentResult`, including readiness,
+For a non-interactive snapshot, use
+`await engine.execute(AssessmentRequest(task=task, preview_only=True))`.
+It returns the same `AssessmentResult`, including readiness,
 blocking questions, and useful optional questions with their reasons. Neither
 interaction nor terminal callbacks run, and no resumable session is saved.
 Keep `result.preview_run_id` and `result.session_id` for explicit
@@ -28,6 +28,8 @@ See [Question previews](../guide/concepts/clarification.md#preview-questions-wit
 for policy consequences, failure handling, and remaining I/O.
 
 ::: sufficiency_engine.engine.SufficiencyEngine
+
+::: sufficiency_engine.models.AssessmentRequest
 
 ::: sufficiency_engine.config.EngineConfig
 

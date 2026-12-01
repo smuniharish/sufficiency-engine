@@ -7,6 +7,7 @@ import json
 import sys
 import tempfile
 from pathlib import Path
+from typing import Literal
 
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
@@ -27,8 +28,7 @@ class HostState(BaseModel):
     task: str
     session_id: str
     repository: str
-    assessment: dict[str, JsonValue] | None = None
-    response: JsonValue = None
+    kind: Literal["fix", "documentation"] = "fix"
     readiness: dict[str, JsonValue] | None = None
     plan: str = ""
     research: str = ""
@@ -106,9 +106,9 @@ async def main():
     def route(state: HostState) -> str:
         if state.readiness is None:
             raise RuntimeError("assessment did not return readiness")
-        return (
-            "supervisor" if AssessmentResult.model_validate(state.readiness).sufficient else "stop"
-        )
+        if not AssessmentResult.model_validate(state.readiness).sufficient:
+            return "stop"
+        return "documenter" if state.kind == "documentation" else "supervisor"
 
     async def supervisor(state: HostState) -> dict[str, JsonValue]:
         calls["after_entry_discovery"] = calls["discovery"]
@@ -164,6 +164,12 @@ async def main():
         )
         return {"final": summary, "events": [*state.events, "supervisor-final"]}
 
+    def documenter(state: HostState) -> dict[str, JsonValue]:
+        (Path(state.repository) / "README.md").write_text(
+            "The sample project supports Linux.\n", encoding="utf-8"
+        )
+        return {"final": "Documentation written.", "events": [*state.events, "documenter"]}
+
     builder.add_node("task_entry", task_entry)
     builder.add_node("readiness", assessment)
     builder.add_node("supervisor", supervisor)
@@ -171,14 +177,18 @@ async def main():
     builder.add_node("developer", developer)
     builder.add_node("tester", tester)
     builder.add_node("final_supervisor", final_supervisor)
+    builder.add_node("documenter", documenter)
     builder.add_edge(START, "task_entry")
     builder.add_edge("task_entry", "readiness")
-    builder.add_conditional_edges("readiness", route, {"supervisor": "supervisor", "stop": END})
+    builder.add_conditional_edges(
+        "readiness", route, {"supervisor": "supervisor", "documenter": "documenter", "stop": END}
+    )
     builder.add_edge("supervisor", "researcher")
     builder.add_edge("researcher", "developer")
     builder.add_edge("developer", "tester")
     builder.add_edge("tester", "final_supervisor")
     builder.add_edge("final_supervisor", END)
+    builder.add_edge("documenter", END)
     graph = builder.compile(checkpointer=InMemorySaver())
 
     with tempfile.TemporaryDirectory(prefix="sufficiency-example-") as directory:
@@ -220,12 +230,19 @@ async def main():
         assert calls["task_entries"] == 1 and calls["discovery"] == 2
         print(finished["final"])
 
-        calls["task_entries"] += 1
-        new_task = await engine.execute(
-            input="Document the project for Linux.", session_id="independent-task"
+        new_task = await graph.ainvoke(
+            {
+                "task": "Document the project for Linux.",
+                "session_id": "independent-task",
+                "repository": directory,
+                "kind": "documentation",
+            },
+            {"configurable": {"thread_id": "documentation-task"}},
         )
-        assert new_task.sufficient and calls["discovery"] == 3 and calls["task_entries"] == 2
-        print("A separately created independent task was assessed explicitly.")
+        assert AssessmentResult.model_validate(new_task["readiness"]).sufficient
+        assert new_task["events"] == ["task-entry", "documenter"]
+        assert calls["discovery"] == 3 and calls["task_entries"] == 2
+        print("The independent documentation task entered the graph and was assessed.")
 
 
 if __name__ == "__main__":

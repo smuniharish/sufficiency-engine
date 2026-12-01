@@ -104,7 +104,12 @@ own model:
 import asyncio
 import json
 
-from sufficiency_engine import AnswerSubmission, InteractionResponse, SufficiencyEngine
+from sufficiency_engine import (
+    AnswerSubmission,
+    AssessmentRequest,
+    InteractionResponse,
+    SufficiencyEngine,
+)
 
 
 async def model_call(messages):
@@ -143,7 +148,7 @@ async def ask_user(payload):
 
 async def main():
     engine = SufficiencyEngine(model_call=model_call, interrupt_call=ask_user)
-    result = await engine.execute(input="Deploy the billing service.")
+    result = await engine.execute(AssessmentRequest(task="Deploy the billing service."))
     print("Status:", result.status.value)
     print("Sufficient:", result.sufficient)
     print("Clarification rounds:", result.iteration_count)
@@ -164,7 +169,7 @@ Status: sufficient
 Sufficient: True
 Clarification rounds: 1
   platform: available, blocking=False
-Audited decisions: 2
+Audited decisions: 4
 ```
 
 Run it with `uv run python examples/quickstart.py`. The
@@ -192,8 +197,8 @@ database, and check them with the extension skill's contract checker. See
 
 ## Benchmarks
 
-Library overhead with a deterministic local model and in-memory AGXAI, so model
-and network time are excluded:
+Historical 1.x library overhead with a deterministic local model and in-memory
+AGXAI; model and network time are excluded. These figures do not certify 2.0:
 
 | Scenario | p50 ms | p95 ms |
 | --- | ---: | ---: |

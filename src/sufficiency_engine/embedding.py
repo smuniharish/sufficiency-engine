@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 
 
 class EmbeddingModelABC(ABC):
-    """Application-owned embedding model for conservative duplicate detection."""
+    """Application-owned embeddings for conservative duplicate-candidate diagnostics."""
 
     @abstractmethod
     async def embed(self, texts: list[str]) -> list[list[float]]:

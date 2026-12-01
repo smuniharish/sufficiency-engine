@@ -12,11 +12,13 @@ available**.
 Required
 :   Every active `mandatory` or `minimum` requirement. An `optional`
     requirement is required only when `require_optional=True`, or when a
-    required requirement depends on it. Dependencies are followed transitively.
+    required requirement depends on it. An unresolved contradiction also
+    makes a requirement required regardless of classification. Dependencies
+    are followed transitively.
 
 Available
 :   Status `available`, or status `assumed` with an
-    [approved assumption](#assumptions).
+    [approved assumption](#assumptions), provided no contradiction remains.
 
 So an unresolved optional requirement does not block by default, a declined
 mandatory requirement keeps blocking, and a missing prerequisite blocks

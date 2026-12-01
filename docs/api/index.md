@@ -7,7 +7,7 @@ own modules. Each entry below shows the module where the class is defined.
 
 | Page | Contents |
 | --- | --- |
-| [Engine](engine.md) | `SufficiencyEngine`, `EngineConfig`, `Limits` |
+| [Engine](engine.md) | `SufficiencyEngine`, `AssessmentRequest`, `EngineConfig`, `Limits` |
 | [Models](models.md) | Assessment results, requirements, clarification payloads, answers, assumptions, and enumerations |
 | [Storage](storage.md) | `PersistenceABC`, `InMemoryPersistence`, `SessionScope`, `SessionClaim`, `StoredSession` |
 | [Provenance and embeddings](provenance.md) | `AGXAIAudit`, `SemanticArchiveABC`, `InMemorySemanticArchive`, `EmbeddingModelABC` |
