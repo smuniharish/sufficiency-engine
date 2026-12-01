@@ -1,10 +1,18 @@
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4, uuid5
 
 import pytest
 from agxai import Decision as XAIDecision
-from agxai import Evidence, ExecutionContext, ExplanationContext, StoreFilter
+from agxai import (
+    Evidence,
+    Execution,
+    ExecutionContext,
+    ExecutionStatus,
+    ExplanationContext,
+    InMemoryProvenanceStore,
+    StoreFilter,
+)
 from hypothesis import given
 from hypothesis import strategies as st
 from pydantic import JsonValue, ValidationError
@@ -20,16 +28,35 @@ from sufficiency_engine.models import (
     RequirementStatus,
 )
 from sufficiency_engine.persistence import InMemoryPersistence, SessionScope
-from sufficiency_engine.provenance import AGXAIAudit, InMemorySemanticArchive
+from sufficiency_engine.provenance import (
+    AGXAIAudit,
+    AuditManifest,
+    InMemorySemanticArchive,
+    _fingerprint,
+)
 
 
 def scope(tenant="tenant", session="session"):
     return SessionScope(application_id="app", tenant_id=tenant, session_id=session)
 
 
+def assessment_state(task):
+    return AssessmentState(
+        schema_version=3,
+        scope=scope(),
+        task=task,
+        source_references=(),
+        assessment_id=uuid4(),
+        run_id=uuid4(),
+        started_at=datetime.now(UTC),
+        phase="discover",
+        audit_integrity_key="0" * 64,
+    )
+
+
 @given(st.text(max_size=200))
 def test_assessment_state_round_trips_without_changing_identity(task):
-    state = AssessmentState(scope=scope(), task=task)
+    state = assessment_state(task)
     restored = AssessmentState.model_validate_json(state.model_dump_json())
     assert restored == state
     assert restored.assessment_id == state.assessment_id
@@ -37,7 +64,7 @@ def test_assessment_state_round_trips_without_changing_identity(task):
 
 
 def test_legacy_state_with_invalid_answers_fails_validation():
-    state = AssessmentState(scope=scope(), task="Deploy").model_dump(mode="json")
+    state = assessment_state("Deploy").model_dump(mode="json")
     state.pop("unresolved_contradictions")
     state["answers"] = None
     with pytest.raises(ValidationError):
@@ -115,6 +142,189 @@ def intent(audit, item=None):
         requirements=[requirement],
         terminal=True,
     )
+
+
+def verification_arguments(pending):
+    return {
+        "scope": scope(),
+        "run_id": pending.execution.context.run_id,
+        "assessment_id": UUID(str(pending.decision.metadata["assessment_id"])),
+        "evidence_ids": tuple(item.id for item in pending.evidence),
+        "decision_ids": (*(item.id for item in pending.requirement_decisions), pending.decision.id),
+        "link_ids": tuple(item.id for item in pending.links),
+        "interaction_ids": tuple[UUID, ...](),
+        "terminal_action": "insufficient",
+        "manifest": AuditManifest.from_intent(pending),
+        "step": 0,
+    }
+
+
+@pytest.mark.parametrize("collision", ["records", "artifacts", "cross-type"])
+def test_manifest_rejects_ambiguous_intent_identifiers(collision):
+    pending = intent(AGXAIAudit())
+    if collision == "records":
+        pending = pending.model_copy(update={"links": (*pending.links, pending.links[0])})
+    elif collision == "artifacts":
+        pending = pending.model_copy(update={"evidence": (*pending.evidence, pending.evidence[0])})
+    else:
+        pending = pending.model_copy(
+            update={
+                "execution": pending.execution.model_copy(update={"id": pending.evidence[0].id})
+            }
+        )
+    with pytest.raises(ProvenanceError, match="ambiguous"):
+        AuditManifest.from_intent(pending)
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "no-manifest",
+        "no-step",
+        "no-evidence",
+        "no-decision",
+        "incomplete-artifacts",
+        "incomplete-records",
+        "empty",
+        "duplicate-record-id",
+        "state-commitment",
+        "start-time",
+    ],
+)
+async def test_provenance_verification_rejects_invalid_expectations(problem):
+    audit = AGXAIAudit()
+    pending = intent(audit)
+    await audit.commit(pending, scope=scope())
+    evidence_ids: tuple[UUID, ...] = tuple(item.id for item in pending.evidence)
+    decision_ids: tuple[UUID, ...] = (
+        *(item.id for item in pending.requirement_decisions),
+        pending.decision.id,
+    )
+    link_ids: tuple[UUID, ...] = tuple(item.id for item in pending.links)
+    full_manifest = AuditManifest.from_intent(pending)
+    manifest: AuditManifest | None = full_manifest
+    step: int | None = 0
+    commitment: str | None = None
+    started_at: datetime | None = None
+    if problem == "no-manifest":
+        manifest = None
+    elif problem == "no-step":
+        step = None
+    elif problem == "no-evidence":
+        evidence_ids = ()
+    elif problem == "no-decision":
+        decision_ids = ()
+    elif problem == "incomplete-artifacts":
+        manifest = full_manifest.model_copy(update={"artifacts": {}})
+    elif problem == "incomplete-records":
+        manifest = full_manifest.model_copy(update={"records": {}})
+    elif problem == "empty":
+        evidence_ids, decision_ids, link_ids, manifest = (), (), (), AuditManifest()
+    elif problem == "duplicate-record-id":
+        link_ids = (pending.execution.id, *link_ids)
+    elif problem == "state-commitment":
+        commitment = "not-the-recorded-commitment"
+    else:
+        started_at = pending.execution.started_at + timedelta(seconds=1)
+    with pytest.raises(ProvenanceError):
+        await audit.verify(
+            scope=scope(),
+            run_id=pending.execution.context.run_id,
+            assessment_id=UUID(str(pending.decision.metadata["assessment_id"])),
+            evidence_ids=evidence_ids,
+            decision_ids=decision_ids,
+            link_ids=link_ids,
+            interaction_ids=(),
+            terminal_action="insufficient",
+            manifest=manifest,
+            step=step,
+            started_at=started_at,
+            state_commitment=commitment,
+        )
+
+
+@pytest.mark.parametrize("problem", ["execution-status", "terminal-action", "artifact-type"])
+async def test_provenance_verification_rejects_semantically_inconsistent_intent(problem):
+    audit = AGXAIAudit()
+    pending = intent(audit)
+    if problem == "execution-status":
+        pending = pending.model_copy(
+            update={
+                "execution": pending.execution.model_copy(update={"status": ExecutionStatus.FAILED})
+            }
+        )
+    elif problem == "terminal-action":
+        pending = pending.model_copy(
+            update={
+                "decision": pending.decision.model_copy(update={"selected_action": "sufficient"})
+            }
+        )
+    else:
+        wrong_type = pending.evidence[0].model_copy(update={"id": pending.decision.id})
+        pending = pending.model_copy(update={"decision": wrong_type})
+    await audit.commit(pending, scope=scope())
+    with pytest.raises(ProvenanceError, match="does not match"):
+        await audit.verify(**verification_arguments(pending))
+
+
+@pytest.mark.parametrize("target", ["store", "archive"])
+async def test_unexpected_record_in_the_assessment_run_is_rejected(target):
+    audit = AGXAIAudit()
+    pending = intent(audit)
+    await audit.commit(pending, scope=scope())
+    if target == "store":
+        await audit.store.write(pending.execution.model_copy(update={"id": uuid4()}))
+    else:
+        await audit.archive.record(pending.evidence[0].model_copy(update={"id": uuid4()}))
+    with pytest.raises(ProvenanceError, match="unexpected records"):
+        await audit.verify(**verification_arguments(pending))
+
+
+async def test_records_of_another_run_in_the_same_store_are_ignored():
+    audit = AGXAIAudit()
+    pending = intent(audit)
+    await audit.commit(pending, scope=scope())
+    await audit.commit(intent(audit), scope=scope())
+    await audit.verify(**verification_arguments(pending))
+
+
+async def test_provenance_verification_rejects_a_store_that_exceeds_page_limit():
+    class OversizedPageStore(InMemoryProvenanceStore):
+        extra: tuple[Execution, ...] = ()
+
+        async def query(self, query):
+            for item in self.extra[: query.limit + 1]:
+                yield item
+
+    store = OversizedPageStore()
+    audit = AGXAIAudit(store=store)
+    pending = intent(audit)
+    await audit.commit(pending, scope=scope())
+    store.extra = tuple(pending.execution.model_copy(update={"id": uuid4()}) for _ in range(129))
+    arguments = verification_arguments(pending)
+    manifest = arguments["manifest"]
+    arguments["interaction_ids"] = tuple(item.id for item in store.extra)
+    arguments["manifest"] = manifest.model_copy(
+        update={
+            "records": {
+                **manifest.records,
+                **{item.id: _fingerprint(item) for item in store.extra},
+            }
+        }
+    )
+    with pytest.raises(ProvenanceError, match="pagination"):
+        await audit.verify(**arguments)
+
+
+async def test_unstarted_verification_surfaces_archive_failure():
+    class UnavailableArchive(InMemorySemanticArchive):
+        async def get(self, artifact_id, *, context):
+            raise RuntimeError("private storage details")
+
+    audit = AGXAIAudit(archive=UnavailableArchive())
+    with pytest.raises(ProvenanceError, match="verification failed") as raised:
+        await audit._verify_unstarted(scope=scope(), run_id=uuid4(), assessment_id=uuid4())
+    assert "private" not in str(raised.value)
 
 
 async def test_real_agxai_artifacts_lineage_explanation_and_idempotent_replay():
@@ -244,6 +454,8 @@ async def test_provenance_verification_checks_identity_type_and_unrelated_artifa
             link_ids=links,
             interaction_ids=(),
             terminal_action="insufficient",
+            manifest=AuditManifest.from_intent(pending),
+            step=0,
         )
 
     with pytest.raises(ProvenanceError, match="incomplete"):
@@ -253,6 +465,11 @@ async def test_provenance_verification_checks_identity_type_and_unrelated_artifa
 
     unrelated = pending.evidence[0].model_copy(update={"id": uuid4()})
     await audit.archive.record(unrelated)
+    with pytest.raises(ProvenanceError, match="unexpected records"):
+        await verify(evidence_ids, link_ids)
+    await audit.archive.delete_run(context)
+    for artifact in (*pending.evidence, *pending.requirement_decisions, pending.decision):
+        await audit.archive.record(artifact)
     await verify(evidence_ids, link_ids)
 
     duplicate = pending.evidence[0].model_copy(update={"id": pending.decision.id})
@@ -285,7 +502,7 @@ async def test_provenance_verification_checks_identity_type_and_unrelated_artifa
 
 async def test_provenance_verification_surfaces_store_read_failure():
     class UnavailableArchive(InMemorySemanticArchive):
-        async def list_run(self, *, context):
+        async def get(self, artifact_id, *, context):
             raise RuntimeError("private storage details")
 
     audit = AGXAIAudit(archive=UnavailableArchive())
@@ -304,8 +521,63 @@ async def test_provenance_verification_surfaces_store_read_failure():
             link_ids=tuple(item.id for item in pending.links),
             interaction_ids=(),
             terminal_action="insufficient",
+            manifest=AuditManifest.from_intent(pending),
+            step=0,
         )
     assert "private" not in str(raised.value)
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+async def test_provenance_verification_reads_short_pages_and_detects_late_duplicates(duplicate):
+    class ShortPageStore(InMemoryProvenanceStore):
+        duplicate_at = -1
+        offsets: list[int]
+
+        def __init__(self):
+            super().__init__()
+            self.offsets = []
+            self.extra = None
+
+        async def query(self, query):
+            self.offsets.append(query.offset)
+            if query.offset == self.duplicate_at and self.extra is not None:
+                yield self.extra
+                return
+            short_page = StoreFilter(
+                application_id=query.application_id,
+                tenant_id=query.tenant_id,
+                run_id=query.run_id,
+                limit=2,
+                offset=query.offset,
+            )
+            async for record in super().query(short_page):
+                yield record
+
+    store = ShortPageStore()
+    audit = AGXAIAudit(store=store)
+    pending = intent(audit)
+    await audit.commit(pending, scope=scope())
+    store.duplicate_at = 1 + len(pending.events) + len(pending.links)
+    store.extra = pending.execution if duplicate else None
+    kwargs = {
+        "scope": scope(),
+        "run_id": pending.execution.context.run_id,
+        "assessment_id": UUID(str(pending.decision.metadata["assessment_id"])),
+        "evidence_ids": tuple(item.id for item in pending.evidence),
+        "decision_ids": (*(item.id for item in pending.requirement_decisions), pending.decision.id),
+        "link_ids": tuple(item.id for item in pending.links),
+        "interaction_ids": (),
+        "terminal_action": "insufficient",
+        "manifest": AuditManifest.from_intent(pending),
+        "step": 0,
+    }
+    if duplicate:
+        with pytest.raises(ProvenanceError, match="ambiguous"):
+            await audit.verify(**kwargs)
+    else:
+        await audit.verify(**kwargs)
+    assert len(store.offsets) > 2
+    assert store.duplicate_at in store.offsets
 
 
 class FlakyArchive(InMemorySemanticArchive):

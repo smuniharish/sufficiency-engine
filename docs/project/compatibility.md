@@ -8,7 +8,7 @@ from 1.0.0. This page states what may change between releases and how stored ses
 | Component | Supported |
 | --- | --- |
 | Python | 3.12+; CI targets 3.12, 3.13, 3.14, and 3.15 on Linux and Windows |
-| AGXAI | `>=2.0.0,<3` |
+| AGXAI | `>=2.0.1,<3` |
 | Pydantic | `>=2.14.4,<3` |
 | LangGraph (optional) | `>=1.2.24,<2` |
 | OpenTelemetry API (optional) | `>=1.45.2,<2` |
@@ -53,7 +53,7 @@ hosts keep the same assessment state in their graph checkpoint.
 | Field | Current value | Meaning |
 | --- | --- | --- |
 | `StoredSession.version` | `1` | The storage envelope format |
-| `schema_version` in the assessment state | `2` | The assessment state format |
+| `schema_version` in the assessment state | `3` (unreleased) | The assessment state format |
 
 An unknown or invalid version is rejected when the session is resumed, with a
 `SerializationError`, before any model call, callback, or write. A session is
@@ -61,9 +61,14 @@ never partially read or silently reinterpreted.
 
 ## Upgrading with active sessions
 
-The 2.0 release changes `schema_version` from `1` to `2` and provides no
-automatic migration. Version 1.x standalone snapshots and graph checkpoints
-must be completed or retained with a 1.x deployment. For future changes:
+The 2.0 release changed `schema_version` from `1` to `2`. The unreleased
+integrity changes use schema `3` and cannot safely reconstruct trusted
+expectations for older audit records. Complete or retain existing 1.x and 2.0
+standalone snapshots and graph checkpoints with their original deployment; no
+automatic migration is provided. Direct `AGXAIAudit.verify` calls also require
+an `AuditManifest` built from trusted prepared intents, and checkpointed graph
+execution requires `ainvoke` or `astream`. These incompatible changes require a
+major release rather than a 2.0.x patch. For future changes:
 
 1. The changelog states the change and whether earlier sessions can be read.
 2. Finish or delete paused sessions before upgrading, unless the changelog

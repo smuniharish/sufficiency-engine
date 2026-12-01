@@ -1,8 +1,10 @@
+import asyncio
 import json
 from copy import deepcopy
 from uuid import UUID, uuid4
 
 import pytest
+from agxai import Decision as XAIDecision
 from agxai import Execution, ExecutionContext, StoreFilter
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
@@ -13,7 +15,9 @@ from langgraph.types import Command
 from pydantic import BaseModel, JsonValue
 
 from sufficiency_engine import AGXAIAudit, AssessmentResult, EngineConfig, SufficiencyEngine
-from sufficiency_engine.exceptions import ConfigurationError, ProvenanceError
+from sufficiency_engine._state import AssessmentState
+from sufficiency_engine.config import Limits
+from sufficiency_engine.exceptions import ClarificationError, ConfigurationError, ProvenanceError
 from sufficiency_engine.integrations.langgraph import AssessmentGraphInput, build_assessment_graph
 from sufficiency_engine.provenance import InMemorySemanticArchive
 
@@ -79,6 +83,23 @@ async def test_interrupt_resume_uses_same_checkpoint_and_no_standalone_session()
     assert readiness.sufficient
     assert readiness.iteration_count == 1
     assert readiness.questions[0].id.hex == payload["questions"][0]["id"].replace("-", "")
+    assert len(calls) == 2
+
+
+async def test_finished_graph_thread_does_not_repeat_assessment_or_accept_a_new_task():
+    calls = []
+    graph = build_assessment_graph(
+        SufficiencyEngine(model_call=model_with_calls(calls)), checkpointer=InMemorySaver()
+    )
+    config = {"configurable": {"thread_id": "finished-thread"}}
+    paused = await graph.ainvoke({"task": "Deploy", "session_id": "finished"}, config)
+    response = answer(paused["__interrupt__"][0].value)
+    finished = await graph.ainvoke(Command(resume=response), config)
+    result = AssessmentResult.model_validate(finished["readiness"])
+    repeated = await graph.ainvoke(Command(resume=response), config)
+    assert AssessmentResult.model_validate(repeated["readiness"]) == result
+    with pytest.raises(ConfigurationError, match="task does not match"):
+        await graph.ainvoke({"task": "A new objective", "session_id": "finished"}, config)
     assert len(calls) == 2
 
 
@@ -343,7 +364,7 @@ async def test_parent_graph_recovers_when_answer_audit_fails(child_checkpointer)
     archive.fail_once = True
     with pytest.raises(ProvenanceError, match="provenance"):
         await graph.ainvoke(command, config)
-    assert len(calls) == 2
+    assert len(calls) == 1
     recovered = await graph.ainvoke(command, config)
     assert AssessmentResult.model_validate(recovered["readiness"]).sufficient
     assert len(calls) == 2
@@ -371,6 +392,217 @@ async def test_graph_rejects_mismatched_checkpoint_channels(tampered, message):
     await graph._graph.aupdate_state(config, tampered, as_node="prepare")
     with pytest.raises(ConfigurationError, match=message):
         await graph.ainvoke(Command(resume=answer(payload)), config)
+
+
+async def test_graph_rejects_a_checkpoint_with_forged_readiness():
+    graph = build_assessment_graph(
+        SufficiencyEngine(model_call=model_with_calls([])), checkpointer=InMemorySaver()
+    )
+    config = {"configurable": {"thread_id": "forged-readiness"}}
+    paused = await graph.ainvoke({"task": "Deploy", "session_id": "audit"}, config)
+    payload = paused["__interrupt__"][0].value
+    ready_engine = SufficiencyEngine(
+        model_call=lambda _messages: {
+            "requirements": [
+                {
+                    **proposal(),
+                    "status": "available",
+                    "evidence_quote": "Linux",
+                    "necessity": "not_needed",
+                }
+            ]
+        }
+    )
+    from sufficiency_engine import AssessmentRequest
+
+    unrelated = await ready_engine.execute(AssessmentRequest(task="Deploy Linux"))
+    assert unrelated.sufficient
+    await graph._graph.aupdate_state(
+        config, {"readiness": unrelated.model_dump(mode="json")}, as_node="audit"
+    )
+    with pytest.raises(ConfigurationError, match="readiness"):
+        await graph.ainvoke(Command(resume=answer(payload)), config)
+
+
+@pytest.mark.parametrize("forgery", ["no-assessment", "incomplete", "completed"])
+async def test_graph_rejects_readiness_inconsistent_with_its_checkpoint(forgery):
+    graph = build_assessment_graph(
+        SufficiencyEngine(model_call=model_with_calls([])), checkpointer=InMemorySaver()
+    )
+    config = {"configurable": {"thread_id": "readiness-mismatch"}}
+    paused = await graph.ainvoke({"task": "Deploy"}, config)
+    response = answer(paused["__interrupt__"][0].value)
+    if forgery == "completed":
+        await graph.ainvoke(Command(resume=response), config)
+    update: dict[str, JsonValue] = {"readiness": {"sufficient": True, "status": "sufficient"}}
+    if forgery == "no-assessment":
+        update["assessment"] = None
+    await graph._graph.aupdate_state(
+        config, update, as_node="audit" if forgery == "completed" else "prepare"
+    )
+    with pytest.raises(ConfigurationError, match="readiness"):
+        await graph.ainvoke(Command(resume=response), config)
+
+
+async def test_graph_rejects_removed_checkpoint_source_references():
+    graph = build_assessment_graph(
+        SufficiencyEngine(model_call=model_with_calls([])), checkpointer=InMemorySaver()
+    )
+    config = {"configurable": {"thread_id": "removed-source"}}
+    paused = await graph.ainvoke({"task": "Deploy", "source_references": [str(uuid4())]}, config)
+    payload = paused["__interrupt__"][0].value
+    await graph._graph.aupdate_state(config, {"source_references": None}, as_node="prepare")
+    with pytest.raises(ConfigurationError, match="source references"):
+        await graph.ainvoke(Command(resume=answer(payload)), config)
+
+
+async def test_graph_rejects_a_checkpoint_reset_to_an_unstarted_assessment():
+    calls = []
+    engine = SufficiencyEngine(model_call=model_with_calls(calls))
+    graph = build_assessment_graph(engine, checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "reset-assessment"}}
+    paused = await graph.ainvoke({"task": "Deploy"}, config)
+    assessment = engine._unseal((await graph.aget_state(config)).values["assessment"])
+    fresh = AssessmentState(
+        schema_version=assessment.schema_version,
+        scope=assessment.scope,
+        task=assessment.task,
+        source_references=assessment.source_references,
+        assessment_id=assessment.assessment_id,
+        run_id=assessment.run_id,
+        started_at=assessment.started_at,
+        phase="discover",
+        audit_integrity_key=assessment.audit_integrity_key,
+    )
+    await graph._graph.aupdate_state(config, {"assessment": engine._seal(fresh)}, as_node="prepare")
+    result = await graph.ainvoke(Command(resume=answer(paused["__interrupt__"][0].value)), config)
+    readiness = AssessmentResult.model_validate(result["readiness"])
+    assert not readiness.sufficient
+    assert readiness.errors[-1].code == "provenance_error"
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("field", ["run_id", "source_references", "phase", "audit_integrity_key"])
+async def test_graph_rejects_checkpoint_missing_assessment_identity(field):
+    calls = []
+    graph = build_assessment_graph(
+        SufficiencyEngine(model_call=model_with_calls(calls)), checkpointer=InMemorySaver()
+    )
+    config = {"configurable": {"thread_id": "missing-identity"}}
+    paused = await graph.ainvoke({"task": "Deploy"}, config)
+    saved = deepcopy((await graph.aget_state(config)).values["assessment"])
+    saved.pop(field)
+    await graph._graph.aupdate_state(config, {"assessment": saved}, as_node="prepare")
+    with pytest.raises(ConfigurationError, match="state is invalid"):
+        await graph.ainvoke(Command(resume=answer(paused["__interrupt__"][0].value)), config)
+    assert len(calls) == 1
+
+
+async def test_graph_does_not_return_success_if_telemetry_alters_verified_provenance():
+    audit = AGXAIAudit()
+    item = {
+        **proposal(),
+        "status": "available",
+        "evidence_quote": "Linux",
+        "necessity": "not_needed",
+    }
+
+    async def telemetry(event):
+        if event.operation == "provenance" and event.outcome == "ok":
+            context = ExecutionContext(
+                application_id="application",
+                tenant_id="default",
+                graph_id="sufficiency-engine",
+                run_id=event.run_id,
+                thread_id="graph-verification",
+            )
+            decision = await audit.archive.get(event.decision_id, context=context)
+            assert isinstance(decision, XAIDecision)
+            await audit.archive.record(decision.model_copy(update={"selected_action": "altered"}))
+
+    engine = SufficiencyEngine(
+        model_call=lambda _messages: {"requirements": [item]},
+        telemetry_call=telemetry,
+        audit=audit,
+    )
+    graph = build_assessment_graph(engine, checkpointer=InMemorySaver())
+    result = await graph.ainvoke(
+        {"task": "Deploy Linux", "session_id": "graph-verification"},
+        {"configurable": {"thread_id": "graph-verification"}},
+    )
+    readiness = AssessmentResult.model_validate(result["readiness"])
+    assert not readiness.sufficient
+    assert readiness.errors[-1].code == "provenance_error"
+
+
+async def test_graph_resume_requires_a_checkpoint():
+    graph = build_assessment_graph(
+        SufficiencyEngine(model_call=model_with_calls([])), checkpointer=InMemorySaver()
+    )
+    with pytest.raises(ConfigurationError, match="checkpoint"):
+        await graph.ainvoke(
+            Command(resume={"answers": []}), {"configurable": {"thread_id": "missing"}}
+        )
+    graph_without_saver = build_assessment_graph(SufficiencyEngine(model_call=model_with_calls([])))
+    with pytest.raises(ConfigurationError, match="checkpoint"):
+        await graph_without_saver.ainvoke(Command())
+
+
+async def test_graph_cancellation_finishes_without_reassessment():
+    calls = []
+    graph = build_assessment_graph(
+        SufficiencyEngine(model_call=model_with_calls(calls)), checkpointer=InMemorySaver()
+    )
+    config = {"configurable": {"thread_id": "cancelled-graph"}}
+    await graph.ainvoke({"task": "Deploy"}, config)
+    result = await graph.ainvoke(Command(resume={"cancelled": True}), config)
+    readiness = AssessmentResult.model_validate(result["readiness"])
+    assert readiness.status.value == "cancelled"
+    assert not readiness.sufficient
+    assert len(calls) == 1
+
+
+async def test_graph_rejects_oversized_resume_before_consuming_checkpoint():
+    graph = build_assessment_graph(
+        SufficiencyEngine(model_call=model_with_calls([])), checkpointer=InMemorySaver()
+    )
+    config = {"configurable": {"thread_id": "large-response"}}
+    paused = await graph.ainvoke({"task": "Deploy"}, config)
+    checkpoint = await graph.aget_state(config)
+    payload = paused["__interrupt__"][0].value
+    response = answer(payload)
+    response["answers"][0]["values"][payload["questions"][0]["requirement_ids"][0]] = "é" * 600_000
+    with pytest.raises(ClarificationError, match="response.*size"):
+        await graph.ainvoke(Command(resume={**response, "cancelled": True}), config)
+    assert (await graph.aget_state(config)).values == checkpoint.values
+
+
+async def test_embedded_graph_rejects_an_oversized_response_and_can_resume():
+    calls = []
+    engine = SufficiencyEngine(
+        model_call=model_with_calls(calls),
+        config=EngineConfig(limits=Limits(max_clarification_bytes=512)),
+    )
+    node = build_assessment_graph(engine)
+
+    async def readiness(state: HostState, config: RunnableConfig):
+        return await node(state, config)
+
+    builder = StateGraph(HostState)
+    builder.add_node("readiness", readiness)
+    builder.add_edge(START, "readiness")
+    builder.add_edge("readiness", END)
+    graph = builder.compile(checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "large-parent-response"}}
+    paused = await graph.ainvoke({"task": "Deploy"}, config)
+    payload = paused["__interrupt__"][0].value
+    oversized = answer(payload)
+    oversized["answers"][0]["values"][payload["questions"][0]["requirement_ids"][0]] = "x" * 600
+    again = await graph.ainvoke(Command(resume=oversized), config)
+    assert again["__interrupt__"][0].value["questions"][0]["id"] == payload["questions"][0]["id"]
+    assert len(calls) == 1
+    result = await graph.ainvoke(Command(resume=answer(payload)), config)
+    assert AssessmentResult.model_validate(result["readiness"]).sufficient
 
 
 async def test_graph_checks_checkpoint_task_scope_session_and_source_references():
@@ -476,6 +708,37 @@ async def test_graph_stream_refuses_missing_provenance_without_consuming_resume(
     ).sufficient
 
 
+@pytest.mark.parametrize("method", ["invoke", "stream"])
+async def test_sync_finished_graph_refuses_missing_provenance(method):
+    audit = AGXAIAudit()
+    graph = build_assessment_graph(
+        SufficiencyEngine(model_call=model_with_calls([]), audit=audit),
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "sync-tampered"}}
+    paused = await graph.ainvoke({"task": "Deploy"}, config)
+    response = answer(paused["__interrupt__"][0].value)
+    completed = await graph.ainvoke(Command(resume=response), config)
+    result = AssessmentResult.model_validate(completed["readiness"])
+    assert result.provenance is not None
+    context = ExecutionContext(
+        application_id="application",
+        tenant_id="default",
+        graph_id="sufficiency-engine",
+        run_id=result.provenance.run_id,
+        thread_id=result.session_id,
+    )
+    await audit.archive.delete_run(context)
+
+    def replay():
+        if method == "invoke":
+            return graph.invoke(Command(resume=response), config)
+        return list(graph.stream(Command(resume=response), config))
+
+    with pytest.raises(ConfigurationError, match="asynchronous"):
+        await asyncio.to_thread(replay)
+
+
 def test_sync_graph_entry_points_reject_forged_state():
     graph = build_assessment_graph(
         SufficiencyEngine(model_call=model_with_calls([])), checkpointer=InMemorySaver()
@@ -495,8 +758,10 @@ async def test_sync_graph_entry_guards_check_existing_checkpoint(monkeypatch):
     monkeypatch.setattr(graph._graph, "invoke", lambda value, _config, **_kwargs: value)
     monkeypatch.setattr(graph._graph, "stream", lambda value, _config, **_kwargs: iter([value]))
     entry = {"task": "Deploy", "session_id": "session"}
-    assert graph.invoke(entry, config)["task"] == "Deploy"
-    assert list(graph.stream(entry, config))[0]["session_id"] == "session"
+    with pytest.raises(ConfigurationError, match="asynchronous"):
+        graph.invoke(entry, config)
+    with pytest.raises(ConfigurationError, match="asynchronous"):
+        graph.stream(entry, config)
     with pytest.raises(ConfigurationError, match="task does not match"):
         graph.invoke({"task": "Changed", "session_id": "session"}, config)
 

@@ -81,7 +81,9 @@ second standalone session.
   across two processes.
 - **Malformed response:** the response is rejected, one iteration is consumed,
   and the subgraph interrupts again with the same questions. When the budget
-  runs out, the result is `iteration_limit_reached`.
+  runs out, the result is `iteration_limit_reached`. A standalone graph rejects
+  an oversized `Command(resume=...)` before consuming the checkpoint; an
+  embedded graph rejects it while processing the response.
 - **AGXAI outage:** A standalone graph returns a `failed` readiness result with
   `provenance_error`; its audit intent stays in the trusted checkpoint. After
   the store recovers, invoke the thread again with the same `task`,
@@ -111,6 +113,15 @@ second standalone session.
   resume. A standalone `ainvoke` returns a retryable failed result without
   consuming the resume command; an embedded graph or `astream` raises
   `ProvenanceError` so the parent can retry. Repair the stores and retry.
+- Use `ainvoke` or `astream` for checkpointed assessments. Synchronous `invoke`
+  and `stream` reject an existing assessment because verification uses async
+  stores. `get_state` and `aget_state` expose raw checkpoints for inspection;
+  their readiness values have not been independently verified by those methods.
+- Accepted responses are audited before reassessment. Checkpointed assessment
+  state is HMAC-sealed; pass the same `integrity_key` to the engine so
+  coordinated modification of the checkpoint and AGXAI stores is detected.
+  The AGXAI run is derived from the session scope, so do not reuse a standalone
+  session ID as a graph thread for a different assessment.
 - Start a new independent task in a new graph thread or otherwise establish a
   fresh task-entry checkpoint. The host supplies all relevant task information;
   the subgraph does not inspect conversation messages or tool outputs.

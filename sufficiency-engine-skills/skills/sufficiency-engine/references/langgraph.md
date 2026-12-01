@@ -13,7 +13,9 @@ same configured `thread_id`. Validate `readiness` with `AssessmentResult`.
 The adapter separates preparation, audit delivery, interruption, and answer
 application so that native node restart does not repeat interaction-side
 effects before `interrupt()`. Prepared AGXAI intents are checkpointed before
-delivery. Recover a sink failure by invoking the same thread with the same task
+delivery, including an accepted response before reassessment. Restore verifies
+the expected records; protect both checkpoints and AGXAI storage. Recover a sink
+failure by invoking the same thread with the same task
 and session; the assessment is loaded from the trusted checkpoint, never
 supplied by the caller. Reject caller-supplied assessment/readiness values and
 `Command` updates or redirects.

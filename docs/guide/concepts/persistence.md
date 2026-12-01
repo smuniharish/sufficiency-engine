@@ -48,17 +48,20 @@ contract checker.
 
 Session state contains the raw task and accepted answers. Protect it with
 access control, encryption, retention, and deletion policies appropriate for
-that data. The envelope has `version=1` and the assessment `schema_version=2`;
-1.x assessment snapshots and graph checkpoints use a different schema and are
-not resumed by 2.0. Finish or retain them with a 1.x deployment before upgrading;
-an unknown version is rejected on resume, before any model call or write. See
-[Compatibility](../../project/compatibility.md) before upgrading with active
-sessions.
+that data, including expected record fingerprints. Saved state is sealed with
+an HMAC; configure a host-held `integrity_key` so the seal cannot be recomputed
+from the stored salt. The envelope has `version=1` and the unreleased assessment state
+uses `schema_version=3`. Existing 1.x and 2.0 snapshots and graph checkpoints
+cannot be resumed by this format; finish or retain them with their original
+deployment. An unknown version or missing assessment identity is rejected
+before any model call or write. See [Compatibility](../../project/compatibility.md)
+before upgrading with active sessions.
 
 ## Deleting a session
 
 `await engine.delete_session(session_id)` deletes the standalone session and
-its AGXAI run. If deletion stops partway, the session is left as a tombstone:
+its AGXAI run, including a run left behind after the session record was lost.
+If deletion stops partway, the session is left as a tombstone:
 resuming it fails, and calling `delete_session` again finishes the deletion.
 
 ## LangGraph sessions

@@ -18,6 +18,7 @@ class Limits(BaseModel):
     max_dependency_edges: int = Field(default=2_048, ge=0, strict=True)
     max_questions: int = Field(default=64, ge=1, strict=True)
     max_answer_bytes: int = Field(default=16_384, ge=1, strict=True)
+    max_clarification_bytes: int = Field(default=1_048_576, ge=1, strict=True)
     callback_timeout_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False, strict=True)
 
 

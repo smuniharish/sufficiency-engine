@@ -18,6 +18,8 @@ engine = SufficiencyEngine(
 
 ::: sufficiency_engine.provenance.AGXAIAudit
 
+::: sufficiency_engine.provenance.AuditManifest
+
 ::: sufficiency_engine.provenance.SemanticArchiveABC
 
 ::: sufficiency_engine.provenance.InMemorySemanticArchive

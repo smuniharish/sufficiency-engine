@@ -94,7 +94,7 @@ Status: sufficient
 Sufficient: True
 Clarification rounds: 1
   platform: available, blocking=False
-Audited decisions: 4
+Audited decisions: 6
 ```
 
 ## 4. Read the result

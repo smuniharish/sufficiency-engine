@@ -6,14 +6,88 @@ import asyncio
 import json
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from uuid import UUID, uuid5
 
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue
 from rapidfuzz.fuzz import ratio
 
 from .embedding import EmbeddingModelABC
+from .exceptions import ClarificationError, ModelResponseError
 from .models import AnswerConstraints, AnswerType, ClarificationQuestion, Diagnostic
+
+
+def _response_members(
+    items: Iterable[tuple[object, object]], *, model_response: bool
+) -> Iterator[object]:
+    for key, item in items:
+        if isinstance(key, (str, UUID)):
+            yield key
+        elif model_response and (key is None or isinstance(key, (int, float, bool))):
+            yield json.dumps(key, allow_nan=False)
+        else:
+            raise ValueError("invalid JSON mapping key")
+        yield item
+
+
+def validate_response_size(
+    response: object, max_bytes: int, *, model_response: bool = False
+) -> None:
+    """Bound compact UTF-8 JSON without materializing the full response."""
+    error_type = ModelResponseError if model_response else ClarificationError
+    invalid_message = (
+        "model response is not valid discovery JSON"
+        if model_response
+        else "clarification response must contain finite UTF-8 JSON"
+    )
+    size_message = (
+        "model response exceeds the configured size limit"
+        if model_response
+        else "clarification response exceeds the configured size limit"
+    )
+    frames: list[tuple[Iterator[object], int | None]] = [(iter((response,)), None)]
+    active: set[int] = set()
+    size = 0
+    while frames:
+        iterator, parent = frames[-1]
+        try:
+            value = next(iterator)
+        except StopIteration:
+            frames.pop()
+            if parent is not None:
+                active.remove(parent)
+            continue
+        except (TypeError, ValueError) as exc:
+            raise error_type(invalid_message) from exc
+        original = value
+        if isinstance(value, BaseModel):
+            value = {name: getattr(value, name) for name in type(value).model_fields}
+        children: Iterator[object] | None = None
+        if isinstance(value, Mapping):
+            size += 2 + max(0, len(value) - 1) + len(value)
+            children = _response_members(value.items(), model_response=model_response)
+        elif isinstance(value, (list, tuple)):
+            size += 2 + max(0, len(value) - 1)
+            children = iter(value)
+        else:
+            if isinstance(value, UUID):
+                value = str(value)
+            if isinstance(value, str) and len(value) > max_bytes - size:
+                raise error_type(size_message)
+            if not isinstance(value, (str, int, float, bool)) and value is not None:
+                raise error_type(invalid_message)
+            try:
+                size += len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+            except (TypeError, ValueError) as exc:
+                raise error_type(invalid_message) from exc
+        if size > max_bytes:
+            raise error_type(size_message)
+        if children is not None:
+            identity = id(original)
+            if identity in active:
+                raise error_type(invalid_message)
+            active.add(identity)
+            frames.append((children, identity))
 
 
 def validate_answer(

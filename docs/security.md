@@ -15,17 +15,18 @@ default and what a deployment must still decide.
   not the model, decides what blocks. An unresolved required value stays
   blocking, and a failed, cancelled, or iteration-limited assessment is never
   sufficient.
-- **Bounded input.** [`Limits`](api/engine.md) caps task and answer size,
-  requirements, dependency edges, questions, and callback time. Oversized input
-  is rejected rather than truncated.
+- **Bounded input.** [`Limits`](api/engine.md) caps task, answer, and complete
+  clarification response size, requirements, dependency edges, questions, and
+  callback time. Oversized input is rejected rather than truncated.
 - **Mandatory provenance.** Every decision is recorded through AGXAI in strict
   mode. If recording fails, the result fails with `provenance_error`; it is
   never silently dropped.
 - **Content-free provenance and telemetry.** AGXAI records and telemetry carry
   IDs, counts, statuses, and durations. They never contain the task text or
   answers.
-- **Scoped state.** Sessions and AGXAI records are keyed by application, tenant,
-  and session, and writes require a current claim, fencing token, and revision.
+- **Scoped state.** Sessions use application, tenant, and session scope; AGXAI
+  records use application, tenant, and run scope and carry the session as their
+  thread. Session writes require a current claim, fencing token, and revision.
 - **No ambient configuration.** The library reads no environment variables,
   makes no network calls of its own, and never uses `pickle`.
 
@@ -40,6 +41,7 @@ default and what a deployment must still decide.
 | Readiness | A sufficient result means no known blocker remains. It does not authorize the task or prove that discovery found every requirement; your application decides whether to act. |
 | Callbacks | Callbacks are trusted application code. A timed-out synchronous callback keeps running in its thread, so make side effects idempotent. |
 | Storage extensions | Run custom stores through the [contract checks](guide/how-to/durable-storage.md) and test recovery against the real backend; see [Validate a deployment](guide/how-to/validate-deployment.md). |
+| Integrity boundary | Configure a stable host-held `integrity_key` (at least 32 bytes) stored outside the session, checkpoint, and AGXAI stores; without it the state seal only detects corruption. Protect all three stores: verification narrows, but cannot close, the window between check and use because the stores share no transaction. |
 | Telemetry | Do not add task text or answers to span attributes or logs of your own. |
 | Dependencies | Install only the extras you use, and pin versions in your application. |
 

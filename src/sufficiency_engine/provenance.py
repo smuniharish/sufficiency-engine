@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import math
 import threading
 from abc import abstractmethod
@@ -43,7 +45,7 @@ from agxai.core.models import (
     ExecutionFailedEvent,
     ExecutionStartedEvent,
 )
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from .exceptions import ProvenanceError
 from .models import Answer, ClarificationQuestion, Decision, Diagnostic, Requirement
@@ -128,6 +130,73 @@ class AuditIntent(BaseModel):
     events: tuple[CanonicalEvent, ...] = ()
 
 
+class AuditManifest(BaseModel):
+    """Expected fingerprints of an assessment's AGXAI records and artifacts."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    records: dict[UUID, str] = Field(default_factory=dict)
+    artifacts: dict[UUID, str] = Field(default_factory=dict)
+
+    @classmethod
+    def from_intent(
+        cls, intent: AuditIntent, *, previous: AuditManifest | None = None
+    ) -> AuditManifest:
+        """Extend a trusted manifest with the records of a prepared audit intent."""
+        records = {} if previous is None else dict(previous.records)
+        artifacts = {} if previous is None else dict(previous.artifacts)
+        new_records = (intent.execution, *intent.events, *intent.links)
+        new_artifacts = (*intent.evidence, *intent.requirement_decisions, intent.decision)
+        if len({item.id for item in new_records}) != len(new_records) or len(
+            {item.id for item in new_artifacts}
+        ) != len(new_artifacts):
+            raise ProvenanceError("audit intent contains ambiguous record identifiers")
+        records.update({item.id: _fingerprint(item) for item in new_records})
+        artifacts.update({item.id: _fingerprint(item) for item in new_artifacts})
+        if records.keys() & artifacts.keys():
+            raise ProvenanceError("audit intent contains ambiguous record identifiers")
+        return cls(records=records, artifacts=artifacts)
+
+
+def _fingerprint(item: BaseModel) -> str:
+    payload = {"type": type(item).__name__, "value": item.model_dump(mode="json")}
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _intent_matches(actual: AuditIntent, expected: AuditIntent) -> bool:
+    def content(item: BaseModel) -> tuple[str, dict[str, object]]:
+        value = item.model_dump(mode="json")
+        value.pop("timestamp", None)
+        if isinstance(item, Execution):
+            value.pop("ended_at", None)
+        if isinstance(item, InterruptEvent):
+            value["interaction"].pop("timestamp", None)
+        if isinstance(item, ExecutionFailedEvent):
+            value["error"].pop("timestamp", None)
+        return type(item).__name__, value
+
+    if (actual.execution.ended_at is None) != (expected.execution.ended_at is None):
+        return False
+    actual_items = (
+        actual.execution,
+        *actual.evidence,
+        *actual.requirement_decisions,
+        actual.decision,
+        *actual.links,
+        *actual.events,
+    )
+    expected_items = (
+        expected.execution,
+        *expected.evidence,
+        *expected.requirement_decisions,
+        expected.decision,
+        *expected.links,
+        *expected.events,
+    )
+    return [content(item) for item in actual_items] == [content(item) for item in expected_items]
+
+
 class AGXAIAudit:
     """Deliver stable, sanitized assessment records through real AGXAI APIs."""
 
@@ -186,6 +255,7 @@ class AGXAIAudit:
         """Prepare replayable AGXAI models without raw task or answer contents."""
         if action not in {
             "pending",
+            "answered",
             "sufficient",
             "insufficient",
             "cancelled",
@@ -520,6 +590,33 @@ class AGXAIAudit:
                 )
         return ()
 
+    async def _verify_unstarted(
+        self, *, scope: SessionScope, run_id: UUID, assessment_id: UUID
+    ) -> None:
+        context = ExecutionContext(
+            application_id=scope.application_id,
+            tenant_id=scope.tenant_id,
+            graph_id="sufficiency-engine",
+            run_id=run_id,
+            thread_id=scope.session_id,
+        )
+        try:
+            async with asyncio.timeout(self.operation_timeout):
+                query = StoreFilter(
+                    application_id=scope.application_id,
+                    tenant_id=scope.tenant_id,
+                    run_id=run_id,
+                    limit=1,
+                )
+                async for _ in self.store.query(query):
+                    raise ProvenanceError("unstarted assessment already has provenance")
+                if await self.archive.get(uuid5(assessment_id, "task-input"), context=context):
+                    raise ProvenanceError("unstarted assessment already has provenance")
+        except ProvenanceError:
+            raise
+        except Exception as exc:
+            raise ProvenanceError("required AGXAI provenance verification failed") from exc
+
     async def verify(
         self,
         *,
@@ -531,14 +628,44 @@ class AGXAIAudit:
         link_ids: Sequence[UUID],
         interaction_ids: Collection[UUID],
         terminal_action: str | None,
+        manifest: AuditManifest | None = None,
+        pending: AuditIntent | None = None,
+        started_at: datetime | None = None,
+        step: int | None = None,
+        state_commitment: str | None = None,
     ) -> None:
-        """Verify restored references against the scoped AGXAI stores."""
-        if not evidence_ids or not decision_ids or not link_ids:
-            raise ProvenanceError("saved assessment has incomplete provenance references")
+        """Verify a trusted intent manifest against the scoped AGXAI stores.
+
+        Build and persist the manifest from prepared intents, not from records
+        read back from an untrusted store. Verification fails without it.
+        """
+        if manifest is None:
+            raise ProvenanceError("saved assessment has no provenance integrity manifest")
         semantic_ids = (*evidence_ids, *decision_ids)
-        record_ids = (uuid5(run_id, "execution"), *link_ids, *interaction_ids)
+        record_ids = (
+            uuid5(run_id, "execution"),
+            uuid5(run_id, "execution.started"),
+            *link_ids,
+            *interaction_ids,
+        )
+        if terminal_action is not None:
+            if step is None:
+                raise ProvenanceError("saved assessment has incomplete provenance references")
+            record_ids += (uuid5(run_id, f"execution.finished:{step}:{terminal_action}"),)
         if len(set(semantic_ids)) != len(semantic_ids) or len(set(record_ids)) != len(record_ids):
             raise ProvenanceError("saved assessment has ambiguous provenance references")
+        if semantic_ids:
+            if (
+                not evidence_ids
+                or not decision_ids
+                or not link_ids
+                or set(manifest.artifacts) != set(semantic_ids)
+                or set(manifest.records) != set(record_ids)
+            ):
+                raise ProvenanceError("saved assessment has incomplete provenance references")
+        elif manifest.artifacts or manifest.records or pending is None:
+            raise ProvenanceError("saved assessment has incomplete provenance references")
+        pending_manifest = AuditManifest.from_intent(pending) if pending else AuditManifest()
         context = ExecutionContext(
             application_id=scope.application_id,
             tenant_id=scope.tenant_id,
@@ -550,36 +677,45 @@ class AGXAIAudit:
             **dict.fromkeys(evidence_ids, Evidence),
             **dict.fromkeys(decision_ids, XAIDecision),
         }
-        records: dict[UUID, type[Execution | ProvenanceLink | InterruptEvent]] = {
-            uuid5(run_id, "execution"): Execution,
-            **dict.fromkeys(link_ids, ProvenanceLink),
-            **dict.fromkeys(interaction_ids, InterruptEvent),
-        }
         try:
             async with asyncio.timeout(self.operation_timeout):
-                seen: set[UUID] = set()
-                for artifact in await self.archive.list_run(context=context):
-                    expected = semantic.get(artifact.id)
-                    if expected is None:
-                        if artifact.id in seen:
-                            raise ProvenanceError("saved assessment provenance is ambiguous")
+                for artifact_id in manifest.artifacts.keys() | pending_manifest.artifacts.keys():
+                    artifact = await self.archive.get(artifact_id, context=context)
+                    expected_hash = manifest.artifacts.get(artifact_id)
+                    pending_hash = pending_manifest.artifacts.get(artifact_id)
+                    if artifact is None:
+                        if expected_hash is not None:
+                            raise ProvenanceError("saved assessment provenance is missing")
                         continue
+                    expected = semantic.get(artifact.id)
                     if (
-                        not isinstance(artifact, expected)
+                        (expected is not None and not isinstance(artifact, expected))
                         or artifact.context != context
                         or artifact.metadata.get("assessment_id") != str(assessment_id)
+                        or _fingerprint(artifact) not in {expected_hash, pending_hash}
                         or (
-                            terminal_action is not None
+                            decision_ids
                             and artifact.id == decision_ids[-1]
                             and (
                                 not isinstance(artifact, XAIDecision)
-                                or artifact.selected_action != terminal_action
+                                or (
+                                    terminal_action is not None
+                                    and artifact.selected_action != terminal_action
+                                )
+                                or (
+                                    state_commitment is not None
+                                    and artifact.metadata.get("state_commitment")
+                                    != state_commitment
+                                )
                             )
                         )
                     ):
                         raise ProvenanceError("saved assessment provenance does not match")
-                    seen.add(artifact.id)
-                    del semantic[artifact.id]
+                expected_artifacts = manifest.artifacts.keys() | pending_manifest.artifacts.keys()
+                for artifact in await self.archive.list_run(context=context):
+                    if artifact.id not in expected_artifacts:
+                        raise ProvenanceError("saved assessment provenance has unexpected records")
+                seen: set[UUID] = set()
                 offset = 0
                 while True:
                     count = 0
@@ -592,18 +728,48 @@ class AGXAIAudit:
                     )
                     async for record in self.store.query(query):
                         count += 1
-                        expected = records.get(record.id)
-                        if expected is not None:
-                            if not isinstance(record, expected) or record.context != context:
+                        if count > query.limit:
+                            raise ProvenanceError("provenance pagination exceeded its limit")
+                        expected_hash = manifest.records.get(record.id)
+                        pending_hash = pending_manifest.records.get(record.id)
+                        if expected_hash is None and pending_hash is None:
+                            raise ProvenanceError(
+                                "saved assessment provenance has unexpected records"
+                            )
+                        if record.id in seen:
+                            raise ProvenanceError("saved assessment provenance is ambiguous")
+                        seen.add(record.id)
+                        if record.context != context or _fingerprint(record) not in {
+                            expected_hash,
+                            pending_hash,
+                        }:
+                            raise ProvenanceError("saved assessment provenance does not match")
+                        if isinstance(record, Execution) and pending is None:
+                            expected_status = (
+                                ExecutionStatus.RUNNING
+                                if terminal_action is None
+                                else ExecutionStatus.FAILED
+                                if terminal_action == "failed"
+                                else ExecutionStatus.CANCELLED
+                                if terminal_action == "cancelled"
+                                else ExecutionStatus.COMPLETED
+                            )
+                            if (
+                                record.status is not expected_status
+                                or (record.ended_at is None) != (terminal_action is None)
+                                or (started_at is not None and record.started_at != started_at)
+                            ):
                                 raise ProvenanceError("saved assessment provenance does not match")
-                            del records[record.id]
-                    if not records or count < 128:
+                    if count == 0:
                         break
                     offset += count
-                if semantic or records:
+                    await asyncio.sleep(0)
+                if manifest.records.keys() - seen:
                     raise ProvenanceError("saved assessment provenance is missing")
         except ProvenanceError:
             raise
+        except LookupError as exc:
+            raise ProvenanceError("saved assessment provenance is ambiguous") from exc
         except Exception as exc:
             raise ProvenanceError("required AGXAI provenance verification failed") from exc
 

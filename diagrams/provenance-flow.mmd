@@ -3,7 +3,8 @@ flowchart LR
     classDef provider fill:#fff7e8,stroke:#c98a12,color:#0f2547
     classDef app fill:#ecf8f1,stroke:#2f8f5b,color:#0f2547
 
-    state["Assessment outcome<br/>and opaque references"]:::core
+    state["Assessment state<br/>and audit intent"]:::core
+    manifest["Trusted state commitment<br/>and expected fingerprints"]:::core
 
     subgraph AGXAI["AGXAI"]
         execution["Execution and events"]:::provider
@@ -12,13 +13,21 @@ flowchart LR
         links["Evidence-to-decision links"]:::provider
     end
 
+    verify["Verify scoped record<br/>and artifact contents"]:::core
     result["Readiness result with audit references"]:::app
     retry["Retryable audit failure<br/>resume the assessment"]:::app
 
     state --> execution
     state --> evidence
     state --> decision
+    state --> manifest
     evidence --> links
     decision --> links
-    links --> result
+    execution --> verify
+    evidence --> verify
+    decision --> verify
+    links --> verify
+    manifest --> verify
+    verify -- "verified" --> result
+    verify -- "missing or altered" --> retry
     AGXAI -- "write fails" --> retry

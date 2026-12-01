@@ -21,7 +21,7 @@ from .models import (
     RequirementStatus,
 )
 from .persistence import InMemoryPersistence, PersistenceABC, SessionScope
-from .provenance import AGXAIAudit, InMemorySemanticArchive, SemanticArchiveABC
+from .provenance import AGXAIAudit, AuditManifest, InMemorySemanticArchive, SemanticArchiveABC
 
 __all__ = [
     "AGXAIAudit",
@@ -33,6 +33,7 @@ __all__ = [
     "AssessmentResult",
     "AssessmentStatus",
     "Assumption",
+    "AuditManifest",
     "ClarificationPayload",
     "ClarificationQuestion",
     "EmbeddingModelABC",

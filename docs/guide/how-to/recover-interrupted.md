@@ -39,6 +39,10 @@ result with `clarification_error`. The pending questions are kept. Resume with
 a corrected `response` as shown above. When the iteration budget runs out, the
 assessment ends as `iteration_limit_reached`.
 
+An oversized explicit standalone response raises `ClarificationError` before
+session I/O. Submit a smaller response; it is not truncated. Oversized callback
+responses use the clarification error path above.
+
 ## AGXAI was unavailable
 
 A failed provenance write returns a retryable `failed` result with

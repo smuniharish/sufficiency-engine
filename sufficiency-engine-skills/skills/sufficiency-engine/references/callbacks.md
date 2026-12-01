@@ -22,7 +22,9 @@ Combined questions have separate requirement answer slots. Return only known
 IDs. Use `declined` or `ambiguous` slots explicitly, `corrections` when replacing
 an accepted conflicting value, and `cancelled=True` for cancellation. Falsey
 values such as `0` and `[]` are allowed when their declared constraints permit.
-Malformed responses consume the clarification budget.
+Malformed callback responses consume the clarification budget. The complete
+response is bounded by `Limits.max_clarification_bytes`; oversized explicit
+standalone responses raise `ClarificationError` before session access.
 
 Synchronous callback timeouts do not stop the worker thread. Outstanding work
 is bounded, retries do not overlap a timed-out synchronous model call, and a
@@ -43,7 +45,10 @@ For a required provenance failure,
 repair the sink and resume the same session to replay its persisted stable
 intent. Never create a new successful assessment merely to conceal the failure.
 Durable recovery requires both durable session state and durable AGXAI
-provenance and semantic storage. Task-level `source_references` are opaque
+provenance and semantic storage. Saved state is HMAC-sealed; pass a stable
+host-held `SufficiencyEngine(integrity_key=...)` (32+ bytes, kept outside all
+stores) so the state and AGXAI records cannot be forged together.
+Task-level `source_references` are opaque
 assessment references, not verified per-requirement source attribution.
 
 ## Telemetry

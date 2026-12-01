@@ -99,7 +99,7 @@ skills, so you can leave them out.
     ```
 
     ```text
-    PASS  sufficiency-engine 2.0.0, agxai 2.0.0
+    PASS  sufficiency-engine 2.0.0, agxai 2.0.1
     PASS  a complete task is ready without questions
     PASS  a missing value is asked, answered, and reassessed
     PASS  the result has AGXAI provenance
