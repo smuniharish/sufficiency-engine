@@ -16,6 +16,9 @@ from .embedding import EmbeddingModelABC
 from .exceptions import ClarificationError, ModelResponseError
 from .models import AnswerConstraints, AnswerType, ClarificationQuestion, Diagnostic
 
+# Bounds container nesting so later recursive validation and encoding cannot overflow.
+_MAX_JSON_DEPTH = 64
+
 
 def _response_members(
     items: Iterable[tuple[object, object]], *, model_response: bool
@@ -84,7 +87,7 @@ def validate_response_size(
             raise error_type(size_message)
         if children is not None:
             identity = id(original)
-            if identity in active:
+            if identity in active or len(frames) > _MAX_JSON_DEPTH:
                 raise error_type(invalid_message)
             active.add(identity)
             frames.append((children, identity))

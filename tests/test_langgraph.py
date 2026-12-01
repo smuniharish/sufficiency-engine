@@ -473,6 +473,7 @@ async def test_graph_rejects_a_checkpoint_reset_to_an_unstarted_assessment():
         started_at=assessment.started_at,
         phase="discover",
         audit_integrity_key=assessment.audit_integrity_key,
+        integrity_key_id=assessment.integrity_key_id,
     )
     await graph._graph.aupdate_state(config, {"assessment": engine._seal(fresh)}, as_node="prepare")
     result = await graph.ainvoke(Command(resume=answer(paused["__interrupt__"][0].value)), config)
@@ -482,7 +483,9 @@ async def test_graph_rejects_a_checkpoint_reset_to_an_unstarted_assessment():
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("field", ["run_id", "source_references", "phase", "audit_integrity_key"])
+@pytest.mark.parametrize(
+    "field", ["run_id", "source_references", "phase", "audit_integrity_key", "integrity_key_id"]
+)
 async def test_graph_rejects_checkpoint_missing_assessment_identity(field):
     calls = []
     graph = build_assessment_graph(

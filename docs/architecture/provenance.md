@@ -47,8 +47,10 @@ The adapter records evidence and decisions directly through the registered
   stores; there is no cross-system exactly-once transaction.
 - Saved state is HMAC-sealed and its AGXAI run ID is derived from the session
   scope. With a host-held `integrity_key`, an attacker controlling the state and
-  AGXAI storage cannot forge or roll back a consistent history; without it the
-  seal detects only corruption. Verification rejects unlisted records in the
-  run. Separate stores still do not provide an atomic verification snapshot,
+  AGXAI storage cannot forge or alter a consistent history; without it the
+  seal detects only corruption. Rolling a session back alone leaves unlisted
+  records in the run, which verification rejects; restoring every store
+  together to an earlier consistent copy is not detectable without an external
+  monotonic counter. Separate stores do not provide an atomic verification snapshot,
   and lease renewal around AGXAI writes narrows, but cannot close, the window
   for a superseded writer.

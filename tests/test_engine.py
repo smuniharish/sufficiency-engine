@@ -459,21 +459,40 @@ async def test_complete_task_is_audited_and_notification_is_not_replayed():
     assert notifications == [result]
 
 
-async def test_clarification_preserves_identity_and_falsey_answer():
-    initial = proposal(answer_type="integer", question="How many replicas?")
+@pytest.mark.parametrize(
+    ("answer_type", "value"),
+    [
+        ("integer", 0),
+        ("boolean", False),
+        ("any", None),
+        ("string", ""),
+        ("array", []),
+        ("object", {}),
+        ("string", "none"),
+        ("string", "no"),
+        ("string", "Zürich 東京 🚀"),
+    ],
+)
+async def test_clarification_preserves_identity_and_falsey_answer(answer_type, value):
+    initial = proposal(
+        answer_type=answer_type,
+        question="Which value?",
+        constraints={"nullable": value is None},
+    )
     calls = []
 
     async def interrupt(payload: ClarificationPayload):
         calls.append(payload)
-        return submission(payload, 0)
+        return submission(payload, value)
 
     engine = SufficiencyEngine(
-        model_call=fake_model([initial], [available(initial, 0)]), interrupt_call=interrupt
+        model_call=fake_model([initial], [available(initial, value)]), interrupt_call=interrupt
     )
     result = await engine.execute(AssessmentRequest(task="Deploy the service"))
     assert result.sufficient
     assert result.iteration_count == 1
-    assert result.answers[0].value == 0
+    assert result.answers[0].value == value
+    assert type(result.answers[0].value) is type(value)
     assert result.answers[0].status is AnswerStatus.VALID
     assert result.requirements[0].id == calls[0].requirements[0].id
     assert result.questions[0].status is QuestionStatus.ANSWERED
@@ -1032,6 +1051,7 @@ async def test_resume_rejects_an_audited_session_reset_to_unstarted(orphaned_art
             started_at=state.started_at,
             phase="discover",
             audit_integrity_key=state.audit_integrity_key,
+            integrity_key_id=state.integrity_key_id,
         )
         value.clear()
         value.update(fresh.model_dump(mode="json"))
@@ -1084,6 +1104,7 @@ async def test_resume_validates_an_unstarted_session(forged):
         "started_at",
         "phase",
         "audit_integrity_key",
+        "integrity_key_id",
     ],
 )
 async def test_resume_rejects_missing_unstarted_identity(field):
@@ -2089,6 +2110,44 @@ async def test_lost_lease_cancels_execution_and_releases_the_claim():
     await persistence.release(scope, claim)
 
 
+@pytest.mark.parametrize("external_cancel", [False, True])
+async def test_lost_lease_does_not_leave_or_swallow_task_cancellation(external_cancel):
+    owner: list[asyncio.Task] = []
+
+    class LostLeasePersistence(InMemoryPersistence):
+        renewals = 0
+
+        async def renew(self, scope, claim, lease_seconds):
+            self.renewals += 1
+            if self.renewals > 1:
+                if external_cancel:
+                    owner[0].cancel()
+                raise SessionConflictError("session lease lost")
+            await super().renew(scope, claim, lease_seconds)
+
+    async def model(_messages):
+        await asyncio.Event().wait()
+
+    engine = SufficiencyEngine(model_call=model, persistence=LostLeasePersistence())
+    engine._lease_seconds = 0.3
+
+    async def run():
+        current = asyncio.current_task()
+        assert current is not None
+        owner.append(current)
+        try:
+            await engine.execute(AssessmentRequest(task="Deploy", session_id="lease-cancel"))
+        except SessionConflictError:
+            return current.cancelling()
+
+    task = asyncio.create_task(run())
+    if external_cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+    else:
+        assert await asyncio.wait_for(task, 2) == 0
+
+
 async def test_stalled_lease_renewal_cancels_execution_and_releases_the_claim():
     class StalledRenewal(InMemoryPersistence):
         def __init__(self):
@@ -2498,8 +2557,10 @@ def failing_interrupt(_payload):
 
 
 def reseal(engine, payload):
-    """Seal edited state with its saved salt, as any writer can without integrity_key."""
+    """Seal edited state as any writer can without integrity_key: unkeyed, with its salt."""
     payload = {key: value for key, value in payload.items() if key != "integrity_seal"}
+    if payload.get("integrity_key_id") is not None:
+        payload["integrity_key_id"] = None
     try:
         state = AssessmentState.model_validate(payload)
     except ValidationError:
@@ -2568,6 +2629,17 @@ async def edit_and_reaudit_state(engine, session_id, mutate):
         ({"embedding_model": object()}, "embedding_model must implement EmbeddingModelABC"),
         ({"integrity_key": b"short"}, "integrity_key must be at least 32 bytes"),
         ({"integrity_key": "k" * 40}, "integrity_key must be at least 32 bytes"),
+        (
+            {"integrity_key": b"k" * 32, "previous_integrity_keys": (b"short",)},
+            "integrity_key must be at least 32 bytes",
+        ),
+        (
+            {"integrity_key": b"k" * 32, "previous_integrity_keys": (b"k" * 32,)},
+            "integrity keys must be distinct",
+        ),
+        ({"previous_integrity_keys": (b"k" * 32,)}, "require an integrity_key"),
+        ({"previous_integrity_keys": b"k" * 32}, "sequence of keys"),
+        ({"previous_integrity_keys": None}, "sequence of keys"),
     ],
 )
 def test_invalid_engine_configuration_is_rejected(options, message):
@@ -2849,12 +2921,38 @@ async def test_integrity_key_rejects_state_resealed_with_its_saved_salt():
         state["result"]["completion_reason"] = "Altered result."
 
     await edit_stored_state(engine, "keyed", alter)
-    with pytest.raises(SerializationError, match="integrity check failed"):
+    with pytest.raises(SerializationError, match="sealed without the integrity key"):
         await engine.execute(AssessmentRequest(task="Linux", session_id="keyed", resume=True))
 
 
-@pytest.mark.parametrize("key", [KEY, b"o" * 32, None])
-async def test_restarted_engine_requires_the_same_integrity_key(key):
+async def test_keyed_seal_is_versioned_and_cannot_be_forged_with_the_saved_salt():
+    item = proposal(status="available", evidence_quote="Linux")
+    engine = SufficiencyEngine(model_call=fake_model([item]), integrity_key=KEY)
+    await engine.execute(AssessmentRequest(task="Linux", session_id="versioned"))
+    stored = await engine.persistence.load(engine._scope("versioned"))
+    assert stored is not None
+    seal = stored.state["integrity_seal"]
+    assert isinstance(seal, str) and seal.startswith("hmac-sha256-v1:")
+    assert KEY.hex() not in json.dumps(stored.state)
+    payload = {key: value for key, value in stored.state.items() if key != "integrity_seal"}
+    payload["result"]["completion_reason"] = "Altered result."  # type: ignore[index]
+    state = AssessmentState.model_validate(payload)
+    salt_only = state.model_copy(update={"integrity_key_id": None})
+    forged = SufficiencyEngine(model_call=engine.model_call)._state_seal(salt_only, payload)
+    for candidate in (forged, seal.replace("v1:", "v2:", 1), seal.split(":", 1)[1]):
+        with pytest.raises(SerializationError, match="integrity check failed"):
+            engine._unseal({**payload, "integrity_seal": candidate})
+
+
+@pytest.mark.parametrize(
+    ("key", "message"),
+    [
+        (KEY, None),
+        (b"o" * 32, "unknown integrity key"),
+        (None, "requires an integrity key"),
+    ],
+)
+async def test_restarted_engine_requires_the_same_integrity_key(key, message):
     item = proposal(status="available", evidence_quote="Linux")
     first = SufficiencyEngine(model_call=fake_model([item]), integrity_key=KEY)
     result = await first.execute(AssessmentRequest(task="Linux", session_id="restart"))
@@ -2865,11 +2963,70 @@ async def test_restarted_engine_requires_the_same_integrity_key(key):
         integrity_key=key,
     )
     request = AssessmentRequest(task="Linux", session_id="restart", resume=True)
-    if key == KEY:
+    if message is None:
         assert await restarted.execute(request) == result
     else:
-        with pytest.raises(SerializationError, match="integrity check failed"):
+        with pytest.raises(SerializationError, match=message):
             await restarted.execute(request)
+
+
+async def test_unkeyed_sessions_are_refused_once_an_integrity_key_is_configured():
+    item = proposal(status="available", evidence_quote="Linux")
+    first = SufficiencyEngine(model_call=fake_model([item]))
+    await first.execute(AssessmentRequest(task="Linux", session_id="unkeyed"))
+    keyed = SufficiencyEngine(
+        model_call=fake_model(), persistence=first.persistence, audit=first.audit, integrity_key=KEY
+    )
+    with pytest.raises(SerializationError, match="sealed without the integrity key"):
+        await keyed.execute(AssessmentRequest(task="Linux", session_id="unkeyed", resume=True))
+
+
+async def test_key_rotation_keeps_existing_sessions_on_their_key_until_finished():
+    old_key, new_key = b"o" * 32, KEY
+    unresolved = proposal()
+    first = SufficiencyEngine(
+        model_call=fake_model([unresolved]),
+        interrupt_call=failing_interrupt,
+        integrity_key=old_key,
+    )
+    waiting = await first.execute(AssessmentRequest(task="Deploy", session_id="rotating"))
+    assert waiting.errors[-1].code == "clarification_callback_error"
+    snapshot = await first.persistence.load(first._scope("rotating"))
+    assert snapshot is not None
+    payload = first._payload(first._unseal(snapshot.state))
+
+    rotated = SufficiencyEngine(
+        model_call=fake_model([available(unresolved, "Linux")], [proposal(key="fresh")]),
+        persistence=first.persistence,
+        audit=first.audit,
+        integrity_key=new_key,
+        previous_integrity_keys=(old_key,),
+    )
+    resumed = await rotated.execute(
+        AssessmentRequest(
+            task="Deploy",
+            session_id="rotating",
+            resume=True,
+            response=submission(payload, "Linux"),
+        )
+    )
+    assert resumed.sufficient
+    finished = await first.persistence.load(first._scope("rotating"))
+    assert finished is not None
+    assert rotated._unseal(finished.state).integrity_key_id == first._integrity_key_id
+    await rotated.execute(AssessmentRequest(task="Deploy", session_id="fresh"))
+    fresh = await first.persistence.load(first._scope("fresh"))
+    assert fresh is not None
+    assert rotated._unseal(fresh.state).integrity_key_id == rotated._integrity_key_id
+
+    retired = SufficiencyEngine(
+        model_call=fake_model(),
+        persistence=first.persistence,
+        audit=first.audit,
+        integrity_key=new_key,
+    )
+    with pytest.raises(SerializationError, match="unknown integrity key"):
+        await retired.execute(AssessmentRequest(task="Deploy", session_id="rotating", resume=True))
 
 
 async def test_integrity_key_detects_rollback_to_an_earlier_sealed_state():

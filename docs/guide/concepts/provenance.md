@@ -50,11 +50,27 @@ detects records left behind by a rollback or a replaced state.
 
 Pass a host-held secret of at least 32 bytes as
 `SufficiencyEngine(integrity_key=...)` for durable persistence. Keep it outside
-the session, checkpoint, and AGXAI stores, and keep it stable. State saved under
-another key, or under no key, fails with `SerializationError`. With the key, an
-attacker who controls the state and the stores cannot forge or roll back a
-consistent history. Without it, the seal only detects corruption, because its
-salt is stored with the state.
+the session, checkpoint, and AGXAI stores, and keep it stable. Saved state
+records a non-secret identifier of the key that sealed it and a versioned
+`hmac-sha256-v1` seal. State sealed under an unknown key, or under no key once a
+key is configured, fails with `SerializationError`. With the key, an attacker
+who controls the state and the stores cannot forge or alter a consistent
+history. Without it, the seal only detects corruption, because its salt is
+stored with the state. Neither mode detects restoring every store together to
+an earlier, consistent copy; protect backups and restores accordingly.
+
+To rotate, configure the new key as `integrity_key` and move the old one to
+`previous_integrity_keys`. Existing sessions keep the key they started with;
+new sessions use the new key. Remove the old key once its sessions have
+finished or been deleted:
+
+```python
+engine = SufficiencyEngine(
+    model_call=model_call,
+    integrity_key=secrets_manager.get("sufficiency-engine/current"),
+    previous_integrity_keys=(secrets_manager.get("sufficiency-engine/previous"),),
+)
+```
 
 A lost session whose run still has AGXAI records fails with `provenance_error`
 until you call `delete_session`, which also removes an orphaned run. Session IDs

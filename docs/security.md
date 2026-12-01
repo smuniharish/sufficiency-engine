@@ -41,7 +41,7 @@ default and what a deployment must still decide.
 | Readiness | A sufficient result means no known blocker remains. It does not authorize the task or prove that discovery found every requirement; your application decides whether to act. |
 | Callbacks | Callbacks are trusted application code. A timed-out synchronous callback keeps running in its thread, so make side effects idempotent. |
 | Storage extensions | Run custom stores through the [contract checks](guide/how-to/durable-storage.md) and test recovery against the real backend; see [Validate a deployment](guide/how-to/validate-deployment.md). |
-| Integrity boundary | Configure a stable host-held `integrity_key` (at least 32 bytes) stored outside the session, checkpoint, and AGXAI stores; without it the state seal only detects corruption. Protect all three stores: verification narrows, but cannot close, the window between check and use because the stores share no transaction. |
+| Integrity boundary | Configure a stable host-held `integrity_key` (at least 32 bytes) stored outside the session, checkpoint, and AGXAI stores; without it the state seal only detects corruption. Rotate with `previous_integrity_keys`. Restoring all stores together to an earlier consistent copy is not detected. Protect all three stores: verification narrows, but cannot close, the window between check and use because the stores share no transaction. |
 | Telemetry | Do not add task text or answers to span attributes or logs of your own. |
 | Dependencies | Install only the extras you use, and pin versions in your application. |
 

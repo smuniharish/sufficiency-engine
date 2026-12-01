@@ -50,10 +50,10 @@ Session state contains the raw task and accepted answers. Protect it with
 access control, encryption, retention, and deletion policies appropriate for
 that data, including expected record fingerprints. Saved state is sealed with
 an HMAC; configure a host-held `integrity_key` so the seal cannot be recomputed
-from the stored salt. The envelope has `version=1` and the unreleased assessment state
-uses `schema_version=3`. Existing 1.x and 2.0 snapshots and graph checkpoints
-cannot be resumed by this format; finish or retain them with their original
-deployment. An unknown version or missing assessment identity is rejected
+from the stored salt. The envelope has `version=1` and the assessment state
+uses `schema_version=3`. Existing 1.x and pre-release 2.0 snapshots and graph
+checkpoints cannot be resumed by this format; finish or retain them with their
+original deployment. An unknown version or missing assessment identity is rejected
 before any model call or write. See [Compatibility](../../project/compatibility.md)
 before upgrading with active sessions.
 

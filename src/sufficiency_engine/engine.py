@@ -9,7 +9,7 @@ import json
 import math
 import secrets
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import TypeVar
@@ -79,7 +79,16 @@ _COMPLETION_REASONS = {
 _T = TypeVar("_T")
 _RUN_NAMESPACE = UUID("6f1c2a43-56b8-5d0e-9a51-6a3f0c7d2b84")
 _MIN_INTEGRITY_KEY_BYTES = 32
+_SEAL_VERSION = "hmac-sha256-v1"
+_SEAL_DOMAIN = b"sufficiency-engine/state-seal/v1\x00"
+_COMMITMENT_DOMAIN = b"sufficiency-engine/state-commitment/v1\x00"
+_KEY_ID_DOMAIN = b"sufficiency-engine/key-id/v1"
 _INVALID_STATE = "session state has an invalid or unsupported schema"
+
+
+def _integrity_key_id(key: bytes) -> str:
+    """Identify a key without revealing it, so sessions can select their sealing key."""
+    return hmac.new(key, _KEY_ID_DOMAIN, hashlib.sha256).hexdigest()[:32]
 
 
 class SufficiencyEngine:
@@ -99,8 +108,11 @@ class SufficiencyEngine:
         integrity_key: Optional secret of at least 32 bytes, held by the host and
             never saved. When set, saved state and AGXAI commitments are keyed with
             it, so a party controlling session storage and AGXAI stores cannot
-            forge, alter, or roll back an assessment. Keep it stable: sessions
-            saved under another key fail closed.
+            forge, alter, or downgrade an assessment. Keep it stable: sessions
+            sealed under an unknown key, or without a key, fail closed.
+        previous_integrity_keys: Retired keys still accepted for sessions sealed
+            with them. Each session keeps the key it started with; new sessions
+            use ``integrity_key``. Remove a retired key once its sessions finish.
 
     Synchronous callbacks run in a worker thread. Timeout or cancellation cannot
     forcibly stop an already running synchronous callback. The host must enforce
@@ -121,12 +133,22 @@ class SufficiencyEngine:
         application_id: str = "application",
         tenant_id: str = "default",
         integrity_key: bytes | None = None,
+        previous_integrity_keys: Sequence[bytes] = (),
     ) -> None:
-        if integrity_key is not None and (
-            not isinstance(integrity_key, bytes) or len(integrity_key) < _MIN_INTEGRITY_KEY_BYTES
+        if isinstance(previous_integrity_keys, (bytes, str)) or not isinstance(
+            previous_integrity_keys, Sequence
         ):
-            raise ConfigurationError("integrity_key must be at least 32 bytes")
-        self._integrity_key = integrity_key
+            raise ConfigurationError("previous_integrity_keys must be a sequence of keys")
+        if previous_integrity_keys and integrity_key is None:
+            raise ConfigurationError("previous_integrity_keys require an integrity_key")
+        keys = () if integrity_key is None else (integrity_key, *previous_integrity_keys)
+        for key in keys:
+            if not isinstance(key, bytes) or len(key) < _MIN_INTEGRITY_KEY_BYTES:
+                raise ConfigurationError("integrity_key must be at least 32 bytes")
+        self._integrity_keys = {_integrity_key_id(key): key for key in keys}
+        if len(self._integrity_keys) != len(keys):
+            raise ConfigurationError("integrity keys must be distinct")
+        self._integrity_key_id = None if integrity_key is None else _integrity_key_id(integrity_key)
         if not callable(model_call):
             raise ConfigurationError("model_call must be callable")
         if interrupt_call is not None and not callable(interrupt_call):
@@ -185,19 +207,28 @@ class SufficiencyEngine:
         return uuid5(_RUN_NAMESPACE, name)
 
     def _key(self, state: AssessmentState) -> bytes:
+        """Return the session's keying material; refuse unknown keys and downgrades."""
         salt = bytes.fromhex(state.audit_integrity_key)
-        if self._integrity_key is None:
+        if state.integrity_key_id is None:
+            if self._integrity_keys:
+                raise SerializationError("session state was sealed without the integrity key")
             return salt
-        return hmac.new(self._integrity_key, salt, hashlib.sha256).digest()
+        key = self._integrity_keys.get(state.integrity_key_id)
+        if key is None:
+            if not self._integrity_keys:
+                raise SerializationError("session state requires an integrity key")
+            raise SerializationError("session state was sealed with an unknown integrity key")
+        return hmac.new(key, salt, hashlib.sha256).digest()
 
     def _state_seal(self, state: AssessmentState, payload: Mapping[str, object]) -> str:
         try:
             encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
         except (TypeError, ValueError) as exc:
             raise SerializationError(_INVALID_STATE) from exc
-        return hmac.new(
-            self._key(state), b"state\x00" + encoded.encode("utf-8"), hashlib.sha256
+        digest = hmac.new(
+            self._key(state), _SEAL_DOMAIN + encoded.encode("utf-8"), hashlib.sha256
         ).hexdigest()
+        return f"{_SEAL_VERSION}:{digest}"
 
     def _seal(self, state: AssessmentState) -> dict[str, JsonValue]:
         payload: dict[str, JsonValue] = state.model_dump(mode="json")
@@ -243,6 +274,7 @@ class SufficiencyEngine:
             started_at=datetime.now(UTC),
             phase="discover",
             audit_integrity_key=secrets.token_hex(32),
+            integrity_key_id=self._integrity_key_id,
         )
 
     def _validate_source_references(self, source_references: tuple[UUID, ...]) -> None:
@@ -585,7 +617,8 @@ class SufficiencyEngine:
                 finally:
                     await self._persistence_call(self.persistence.release(scope, claim))
         except asyncio.CancelledError as exc:
-            if failures:
+            # Undo only the heartbeat's own cancellation; an external one still propagates.
+            if failures and owner.uncancel() == 0:
                 raise failures[0] from exc
             raise
 
@@ -1291,7 +1324,9 @@ class SufficiencyEngine:
             "sequence": sequence,
         }
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
-        return hmac.new(self._key(state), encoded.encode("utf-8"), hashlib.sha256).hexdigest()
+        return hmac.new(
+            self._key(state), _COMMITMENT_DOMAIN + encoded.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
 
     def _audit_intent(self, state: AssessmentState, action: str, *, terminal: bool) -> AuditIntent:
         intent = self.audit.prepare(
@@ -1483,6 +1518,7 @@ class SufficiencyEngine:
                     started_at=state.started_at,
                     phase="discover",
                     audit_integrity_key=state.audit_integrity_key,
+                    integrity_key_id=state.integrity_key_id,
                 )
                 if state != pristine:
                     raise ProvenanceError("unstarted assessment contains saved assessment data")

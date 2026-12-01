@@ -1,17 +1,21 @@
 # Changelog
 
-## Unreleased
+## 2.0.0
+
+This is a breaking release. Finish or retain 1.x sessions with a 1.x deployment;
+2.0 does not resume their assessment snapshots or graph checkpoints. Assessment
+state uses schema 3; snapshots written by pre-release 2.0 development builds
+(schema 2) lack integrity manifests and are rejected rather than migrated.
 
 ### Breaking changes
 
-- Require assessment state schema 3. Existing 2.0 schema 2 sessions and
-  checkpoints cannot be safely resumed because they lack integrity manifests;
-  finish or retain them with 2.0 before upgrading. No automatic migration is
-  provided. This change requires a major release.
+- Replace execution keyword arguments with the immutable `AssessmentRequest`
+  and configure policy and limits through `EngineConfig`.
 - Require a trusted `AuditManifest` for direct `AGXAIAudit.verify` calls.
-- Seal saved sessions and LangGraph checkpoints with an HMAC; unsealed or
-  altered state is rejected. Derive each session's AGXAI run ID from its scope,
-  so a session ID identifies one assessment session per application and tenant.
+- Seal saved sessions and LangGraph checkpoints with a versioned HMAC
+  (`hmac-sha256-v1`); unsealed or altered state is rejected. Derive each
+  session's AGXAI run ID from its scope, so a session ID identifies one
+  assessment session per application and tenant.
 - Reject store records and archive artifacts in an assessment run that the
   trusted manifest does not list.
 - Require asynchronous LangGraph invocation or streaming when restoring an
@@ -21,12 +25,25 @@
 
 - `SufficiencyEngine(integrity_key=...)`: a host-held key that keys the state
   seal and the provenance commitment, so whoever controls the stores cannot
-  forge or roll back a consistent history.
+  forge or alter a consistent history.
+- `SufficiencyEngine(previous_integrity_keys=...)`: explicit key rotation.
+  Each session records the identifier of the key it was sealed with and keeps
+  that key until it finishes; sessions sealed under an unknown key, or without
+  a key once one is configured, fail closed.
+- Accept AGXAI 2.0, record requirement-level decisions and interaction
+  provenance, and retain stable, replayable audit identifiers. Require AGXAI
+  2.0.1, which marks failed startups as failed and persists terminal executions
+  before finalizing run state.
 
 ### Fixes
 
-- Renew the session lease immediately before and after AGXAI writes, so a
-  superseded writer stops.
+- Guard LangGraph task entry against caller-supplied internal state; resume only
+  from the host's trusted checkpoint.
+- Renew fenced persistence leases during long assessments and immediately
+  before and after AGXAI writes, so a superseded writer stops. Losing a lease no
+  longer leaves a stale cancellation request on the running task or swallows a
+  concurrent external cancellation.
+- Bound outstanding synchronous callbacks.
 - `delete_session` removes a session's AGXAI run even when no session is saved.
 - Verify complete AGXAI records and semantic artifacts against persisted intent
   fingerprints and bind assessment state to its aggregate decision. Reject
@@ -34,31 +51,16 @@
   non-pristine unstarted state.
 - Audit accepted clarification responses before reassessment; verify existing
   records before replay and again after telemetry callbacks.
+- Block unresolved contradictions regardless of requirement classification,
+  preserve dependencies until supersession, and close obsolete questions.
 - Bound complete clarification responses with `max_clarification_bytes`, and
   reject oversized explicit and standalone graph resume inputs before state I/O.
 - Reject oversized model responses before encoding or serializing their complete
-  contents.
-- Correct dependency references and quickstart output in the documentation.
-
-## 2.0.0
-
-This is a breaking release. Finish or retain 1.x sessions with a 1.x deployment;
-2.0 does not resume their assessment snapshots or graph checkpoints.
-
-- Replace execution keyword arguments with the immutable `AssessmentRequest`
-  and configure policy and limits through `EngineConfig`.
-- Accept AGXAI 2.0, record requirement-level decisions and interaction
-  provenance, and retain stable, replayable audit identifiers.
-- Require AGXAI 2.0.1, which marks failed startups as failed and persists
-  terminal executions before finalizing run state.
-- Guard LangGraph task entry against caller-supplied internal state; resume only
-  from the host's trusted checkpoint.
-- Renew fenced persistence leases during long assessments and bound
-  outstanding synchronous callbacks.
-- Block unresolved contradictions regardless of requirement classification,
-  preserve dependencies until supersession, and close obsolete questions.
+  contents, and reject JSON nested deeper than 64 containers as a response
+  error instead of failing with a recursion error.
 - Upgrade runtime, optional, and development dependencies; use the OpenAI 3
   HTTPX2 transport in the optional live example.
+- Correct dependency references and quickstart output in the documentation.
 
 ## 1.0.2
 

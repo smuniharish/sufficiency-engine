@@ -77,12 +77,14 @@ checkpoint; an embedded graph rejects it during response processing.
 | `telemetry_call` | `None` | Optional observer, such as [OpenTelemetry](../integrations/opentelemetry.md) |
 | `application_id`, `tenant_id` | `"application"`, `"default"` | The scope every session and audit record belongs to |
 | `integrity_key` | `None` | Host-held secret of at least 32 bytes that keys the saved-state seal and provenance commitment; see [Provenance](../guide/concepts/provenance.md) |
+| `previous_integrity_keys` | `()` | Retired keys still accepted for sessions sealed with them during rotation |
 
 The defaults keep everything in memory, which suits tests and examples but
 does not survive a restart. Configure durable storage before production; see
 [Use durable storage](../guide/how-to/durable-storage.md). With durable
 storage, also pass a stable `integrity_key` loaded from your secret manager;
-state saved under a different key cannot be resumed.
+state sealed under a key the engine does not know cannot be resumed. To rotate,
+move the old key to `previous_integrity_keys` until its sessions finish.
 
 ## Sync and async callbacks
 
