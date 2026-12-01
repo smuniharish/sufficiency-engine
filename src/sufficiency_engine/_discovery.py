@@ -209,7 +209,7 @@ def normalize_response(value: object, config: EngineConfig) -> DiscoveryResponse
             if len(value) > max_bytes or len(value.encode("utf-8")) > max_bytes:
                 raise ModelResponseError("model response exceeds the configured size limit")
             data = json.loads(value)
-            json.dumps(data, allow_nan=False)
+            validate_response_size(data, max_bytes, model_response=True)
         elif isinstance(value, Mapping):
             validate_response_size(value, max_bytes, model_response=True)
             encoded = json.dumps(value, allow_nan=False)
@@ -219,7 +219,7 @@ def normalize_response(value: object, config: EngineConfig) -> DiscoveryResponse
         else:
             raise ModelResponseError("model response must be JSON text or a mapping")
         response = DiscoveryResponse.model_validate(data)
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, RecursionError) as exc:
         raise ModelResponseError("model response is not valid discovery JSON") from exc
     if len(response.requirements) > config.limits.max_requirements:
         raise ModelResponseError("model response exceeds the requirement limit")

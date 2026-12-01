@@ -32,7 +32,7 @@ and platform actually used; this metadata review is not legal advice.
 | [`pydantic`](https://pypi.org/project/pydantic/) | Core models | 2.14.3 | 2.14.4 | 2.14.4 | Upgrade within `<3`. |
 | [`rapidfuzz`](https://pypi.org/project/rapidfuzz/) | Core matching | 3.14.6 | 3.14.6 | 3.14.6 | Already current within `<4`. |
 | [`langgraph`](https://pypi.org/project/langgraph/) | Optional integration and dev | 1.2.22 | 1.2.24 | 1.2.24 | Raise the supported minimum to the current compatible release. |
-| [`opentelemetry-api`](https://pypi.org/project/opentelemetry-api/) | Optional observability | 1.45.2 | 1.45.2 | 1.45.2 | Already current within `<2`. |
+| [`opentelemetry-api`](https://pypi.org/project/opentelemetry-api/) | Optional observability | 1.45.2 | 1.45.3 | 1.45.3 | Upgrade within `<2`. |
 
 ## Optional examples and integrations
 
@@ -40,11 +40,11 @@ and platform actually used; this metadata review is not legal advice.
 | --- | --- | ---: | ---: | ---: | --- |
 | [`FlagEmbedding`](https://pypi.org/project/FlagEmbedding/) | Local BGE example | 1.4.2 | 1.4.2 | 1.4.2 | Already current; PyPI does not specify `Requires-Python`, so this optional model stack is not part of the core Python support claim. |
 | [`langgraph-checkpoint-postgres`](https://pypi.org/project/langgraph-checkpoint-postgres/) | PostgreSQL integration checks | 3.2.1 | 3.2.1 | 3.2.1 | Already current within `<4`. |
-| [`opentelemetry-exporter-otlp-proto-http`](https://pypi.org/project/opentelemetry-exporter-otlp-proto-http/) | Local observability integration | 1.45.2 | 1.45.2 | 1.45.2 | Already current within `<2`. |
-| [`opentelemetry-exporter-prometheus`](https://pypi.org/project/opentelemetry-exporter-prometheus/) | Local Prometheus example | 0.66b2 | No stable release | 0.66b2 | Retained as an optional OpenTelemetry beta; PyPI classifies the exporter as Beta. |
+| [`opentelemetry-exporter-otlp-proto-http`](https://pypi.org/project/opentelemetry-exporter-otlp-proto-http/) | Local observability integration | 1.45.2 | 1.45.3 | 1.45.3 | Upgrade within `<2`. |
+| [`opentelemetry-exporter-prometheus`](https://pypi.org/project/opentelemetry-exporter-prometheus/) | Local Prometheus example | 0.66b2 | No stable release | 0.66b3 | Retained as an optional OpenTelemetry beta; PyPI classifies the exporter as Beta. |
 | [`prometheus-client`](https://pypi.org/project/prometheus-client/) | Local Prometheus example | 0.26.0 | 0.26.0 | 0.26.0 | Already current. |
 | [`psycopg`](https://pypi.org/project/psycopg/) | PostgreSQL recovery checks | 3.3.9 | 3.3.9 | 3.3.9 | Already current within `<4`. |
-| [`openai`](https://pypi.org/project/openai/) | Optional live examples | 2.54.0 | 3.60.0 | 3.60.0 | Upgrade the optional live client and migrate its custom transport to HTTPX2. |
+| [`openai`](https://pypi.org/project/openai/) | Optional live examples | 2.54.0 | 3.61.0 | 3.61.0 | Upgrade the optional live client and migrate its custom transport to HTTPX2. |
 | [`httpx2`](https://pypi.org/project/httpx2/) | Optional live TLS transport | transitive | 2.17.0 | 2.17.0 | Declare the transport directly because the live adapter imports it. |
 | [`truststore`](https://pypi.org/project/truststore/) | Optional TLS example | 0.10.5 | 0.10.5 | 0.10.5 | Already current within `<1`. |
 
@@ -55,11 +55,11 @@ and platform actually used; this metadata review is not legal advice.
 | [`griffe-pydantic`](https://pypi.org/project/griffe-pydantic/) | API docs | 1.3.2 | 1.3.2 | 1.3.2 | Already current within `<2`. |
 | [`mkdocstrings-python`](https://pypi.org/project/mkdocstrings-python/) | API docs | 2.0.11 | 2.0.11 | 2.0.11 | Raise the supported minimum to the current compatible release. |
 | [`zensical`](https://pypi.org/project/zensical/) | Documentation site | 0.1.2 | 0.1.4 | 0.1.4 | Upgrade within `<0.2`. |
-| [`hypothesis`](https://pypi.org/project/hypothesis/) | Property tests | 6.170.15 | 6.170.26 | 6.170.26 | Upgrade. |
+| [`hypothesis`](https://pypi.org/project/hypothesis/) | Property tests | 6.170.15 | 6.170.27 | 6.170.27 | Upgrade. |
 | [`langchain-core`](https://pypi.org/project/langchain-core/) | Integration tests | 1.8.2 | 1.8.5 | 1.8.5 | Upgrade the test-only dependency. |
-| [`opentelemetry-sdk`](https://pypi.org/project/opentelemetry-sdk/) | Observability checks | 1.45.2 | 1.45.2 | 1.45.2 | Already current within `<2`. |
+| [`opentelemetry-sdk`](https://pypi.org/project/opentelemetry-sdk/) | Observability checks | 1.45.2 | 1.45.3 | 1.45.3 | Upgrade within `<2`. |
 | [`packaging`](https://pypi.org/project/packaging/) | Distribution checks | 26.3 | 26.4 | 26.4 | Upgrade. |
-| [`pyrefly`](https://pypi.org/project/pyrefly/) | Type checking | 1.4.1 | 1.5.0 | 1.5.0 | Upgrade. |
+| [`pyrefly`](https://pypi.org/project/pyrefly/) | Type checking | 1.4.1 | 1.5.1 | 1.5.1 | Upgrade. |
 | [`pytest`](https://pypi.org/project/pytest/) | Test runner | 9.2.0 | 9.2.0 | 9.2.0 | Already current. |
 | [`pytest-asyncio`](https://pypi.org/project/pytest-asyncio/) | Async tests | 1.5.0 | 1.5.0 | 1.5.0 | Already current. |
 | [`pytest-cov`](https://pypi.org/project/pytest-cov/) | Coverage checks | 7.1.0 | 7.1.0 | 7.1.0 | Already current. |

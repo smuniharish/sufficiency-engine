@@ -49,6 +49,7 @@ class AssessmentState(BaseModel):
     warnings: list[Diagnostic] = Field(default_factory=list)
     errors: list[Diagnostic] = Field(default_factory=list)
     audit_integrity_key: str = Field(pattern=r"^[0-9a-f]{64}$")
+    integrity_key_id: str | None = Field(pattern=r"^[0-9a-f]{32}$")
     audit_manifest: AuditManifest | None = None
     pending_audit: AuditIntent | None = None
     pending_question_ids: list[UUID] = Field(default_factory=list)

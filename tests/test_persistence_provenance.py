@@ -51,6 +51,7 @@ def assessment_state(task):
         started_at=datetime.now(UTC),
         phase="discover",
         audit_integrity_key="0" * 64,
+        integrity_key_id=None,
     )
 
 

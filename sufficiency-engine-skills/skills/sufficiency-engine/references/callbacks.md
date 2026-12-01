@@ -47,7 +47,9 @@ intent. Never create a new successful assessment merely to conceal the failure.
 Durable recovery requires both durable session state and durable AGXAI
 provenance and semantic storage. Saved state is HMAC-sealed; pass a stable
 host-held `SufficiencyEngine(integrity_key=...)` (32+ bytes, kept outside all
-stores) so the state and AGXAI records cannot be forged together.
+stores) so the state and AGXAI records cannot be forged together. Rotate by
+moving the old key to `previous_integrity_keys` until its sessions finish;
+never generate a new key per process.
 Task-level `source_references` are opaque
 assessment references, not verified per-requirement source attribution.
 

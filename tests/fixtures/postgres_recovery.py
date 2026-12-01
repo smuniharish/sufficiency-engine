@@ -25,7 +25,6 @@ from langgraph.types import Command
 from psycopg_pool import AsyncConnectionPool
 
 from sufficiency_engine import AGXAIAudit, AssessmentResult, SufficiencyEngine
-from sufficiency_engine._state import AssessmentState
 from sufficiency_engine.integrations.langgraph import build_assessment_graph
 from sufficiency_engine.provenance import SemanticArchiveABC
 
@@ -157,6 +156,7 @@ async def main(args):
         audit=AGXAIAudit(store=store, archive=archive),
         application_id="sufficiency-test",
         tenant_id="tenant-a",
+        integrity_key=bytes.fromhex(os.environ["SUFFICIENCY_TEST_INTEGRITY_KEY"]),
     )
     try:
         async with AsyncPostgresSaver.from_conn_string(dsn) as checkpointer:
@@ -167,7 +167,7 @@ async def main(args):
                 result = await graph.ainvoke({"task": "Deploy", "session_id": "recovery"}, config)
                 payload = result["__interrupt__"][0].value
                 checkpoint = await graph.aget_state(config)
-                state = AssessmentState.model_validate(checkpoint.values["assessment"])
+                state = engine._unseal(checkpoint.values["assessment"])
                 question = payload["questions"][0]
                 print(
                     json.dumps(
@@ -181,7 +181,7 @@ async def main(args):
                 )
             else:
                 before = await graph.aget_state(config)
-                state = AssessmentState.model_validate(before.values["assessment"])
+                state = engine._unseal(before.values["assessment"])
                 response = {
                     "answers": [
                         {

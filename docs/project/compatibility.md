@@ -53,7 +53,7 @@ hosts keep the same assessment state in their graph checkpoint.
 | Field | Current value | Meaning |
 | --- | --- | --- |
 | `StoredSession.version` | `1` | The storage envelope format |
-| `schema_version` in the assessment state | `3` (unreleased) | The assessment state format |
+| `schema_version` in the assessment state | `3` | The assessment state format |
 
 An unknown or invalid version is rejected when the session is resumed, with a
 `SerializationError`, before any model call, callback, or write. A session is
@@ -61,14 +61,13 @@ never partially read or silently reinterpreted.
 
 ## Upgrading with active sessions
 
-The 2.0 release changed `schema_version` from `1` to `2`. The unreleased
-integrity changes use schema `3` and cannot safely reconstruct trusted
-expectations for older audit records. Complete or retain existing 1.x and 2.0
-standalone snapshots and graph checkpoints with their original deployment; no
-automatic migration is provided. Direct `AGXAIAudit.verify` calls also require
-an `AuditManifest` built from trusted prepared intents, and checkpointed graph
-execution requires `ainvoke` or `astream`. These incompatible changes require a
-major release rather than a 2.0.x patch. For future changes:
+Version 2.0 uses assessment `schema_version` `3`. Snapshots and checkpoints
+from 1.x (schema `1`) and from pre-release 2.0 development builds (schema `2`)
+lack the integrity manifest needed to verify their audit records, so they are
+rejected rather than migrated. Complete or retain them with their original
+deployment. Direct `AGXAIAudit.verify` calls require an `AuditManifest` built
+from trusted prepared intents, and checkpointed graph execution requires
+`ainvoke` or `astream`. For future changes:
 
 1. The changelog states the change and whether earlier sessions can be read.
 2. Finish or delete paused sessions before upgrading, unless the changelog

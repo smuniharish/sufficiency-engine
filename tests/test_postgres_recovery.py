@@ -1,5 +1,6 @@
 import json
 import os
+import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -18,11 +19,14 @@ pytestmark = [
 
 def test_postgres_checkpoint_and_agxai_survive_process_restart():
     script = Path(__file__).parent / "fixtures" / "postgres_recovery.py"
+    # Both processes receive the same host-held key, as a secret manager would supply it.
+    env = {**os.environ, "SUFFICIENCY_TEST_INTEGRITY_KEY": secrets.token_hex(32)}
     first = subprocess.run(
         [sys.executable, str(script), "--phase", "prepare"],
         capture_output=True,
         text=True,
         timeout=120,
+        env=env,
     )
     assert first.returncode == 0, first.stderr
     prepared = json.loads(first.stdout)
@@ -40,6 +44,7 @@ def test_postgres_checkpoint_and_agxai_survive_process_restart():
         capture_output=True,
         text=True,
         timeout=120,
+        env=env,
     )
     assert second.returncode == 0, second.stderr
     resumed = json.loads(second.stdout)

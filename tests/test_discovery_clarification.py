@@ -161,6 +161,32 @@ def test_response_size_rejects_cycles_and_large_collections():
         validate_response_size([None] * 1_000, 20)
 
 
+def nested(depth):
+    value: list[object] = []
+    for _ in range(depth - 1):
+        value = [value]
+    return value
+
+
+def test_response_nesting_depth_is_bounded_before_recursive_validation():
+    validate_response_size({"answer": nested(63)}, 10_000)
+    with pytest.raises(ClarificationError, match="response.*JSON"):
+        validate_response_size({"answer": nested(64)}, 10_000)
+    with pytest.raises(ModelResponseError, match="not valid discovery JSON"):
+        validate_response_size({"answer": nested(64)}, 10_000, model_response=True)
+
+
+@pytest.mark.parametrize("depth", [65, 100_000])
+@pytest.mark.parametrize("as_text", [False, True])
+def test_deeply_nested_model_response_is_a_response_error(depth, as_text):
+    if as_text:
+        value = '{"requirements":[],"extra":' + "[" * depth + "]" * depth + "}"
+    else:
+        value = {"requirements": [], "extra": nested(depth)}
+    with pytest.raises(ModelResponseError, match="not valid discovery JSON"):
+        normalize_response(value, EngineConfig())
+
+
 def test_response_normalization_and_untrusted_schema():
     response = {"requirements": [proposal()]}
     assert (
