@@ -3,7 +3,12 @@
 import asyncio
 import json
 
-from sufficiency_engine import AnswerSubmission, InteractionResponse, SufficiencyEngine
+from sufficiency_engine import (
+    AnswerSubmission,
+    AssessmentRequest,
+    InteractionResponse,
+    SufficiencyEngine,
+)
 
 
 async def model_call(messages):
@@ -42,7 +47,7 @@ async def ask_user(payload):
 
 async def main():
     engine = SufficiencyEngine(model_call=model_call, interrupt_call=ask_user)
-    result = await engine.execute(input="Deploy the billing service.")
+    result = await engine.execute(AssessmentRequest(task="Deploy the billing service."))
     print("Status:", result.status.value)
     print("Sufficient:", result.sufficient)
     print("Clarification rounds:", result.iteration_count)

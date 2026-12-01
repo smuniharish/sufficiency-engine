@@ -11,7 +11,12 @@ provide `interrupt_call`. It receives a `ClarificationPayload` and returns an
 `InteractionResponse` or an equivalent mapping:
 
 ```python
-from sufficiency_engine import AnswerSubmission, InteractionResponse, SufficiencyEngine
+from sufficiency_engine import (
+    AnswerSubmission,
+    AssessmentRequest,
+    InteractionResponse,
+    SufficiencyEngine,
+)
 
 
 async def ask_user(payload):
@@ -28,7 +33,7 @@ async def ask_user(payload):
 
 
 engine = SufficiencyEngine(model_call=model_call, interrupt_call=ask_user)
-result = await engine.execute(input=task)
+result = await engine.execute(AssessmentRequest(task=task))
 if result.sufficient:
     await run_task(task, result)
 ```
@@ -49,12 +54,12 @@ options:
   includes them:
 
 ```python
-result = await engine.execute(input=task)
+result = await engine.execute(AssessmentRequest(task=task))
 if not result.sufficient and result.questions:
     await send_questions(ticket_id, result.questions)
 
 # Later, when the answers arrive:
-result = await engine.execute(input=f"{task}\n\nAnswers:\n{answers_text}")
+result = await engine.execute(AssessmentRequest(task=f"{task}\n\nAnswers:\n{answers_text}"))
 ```
 
 A finished standalone session cannot accept answers. Resuming it with

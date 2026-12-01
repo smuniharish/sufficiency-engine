@@ -6,7 +6,13 @@ import json
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 
-from sufficiency_engine import AnswerSubmission, InteractionResponse, SufficiencyEngine
+from sufficiency_engine import (
+    AnswerSubmission,
+    AssessmentRequest,
+    EngineConfig,
+    InteractionResponse,
+    SufficiencyEngine,
+)
 
 
 def scripted_model(*responses):
@@ -44,7 +50,7 @@ async def main():
             }
         )
     )
-    complete_result = await complete.execute(input="Deploy the service on Linux.")
+    complete_result = await complete.execute(AssessmentRequest(task="Deploy the service on Linux."))
     assert complete_result.sufficient
 
     item = requirement()
@@ -66,7 +72,7 @@ async def main():
         ),
         interrupt_call=answer,
     )
-    clarified = await incomplete.execute(input="Deploy the service.")
+    clarified = await incomplete.execute(AssessmentRequest(task="Deploy the service."))
     assert clarified.sufficient and clarified.iteration_count == 1
 
     assumption = requirement(
@@ -84,9 +90,11 @@ async def main():
     with_assumption = SufficiencyEngine(
         model_call=scripted_model({"requirements": [assumption]}, {"requirements": [assumption]}),
         interrupt_call=approve,
-        allow_assumptions=True,
+        config=EngineConfig(
+            allow_assumptions=True,
+        ),
     )
-    approved = await with_assumption.execute(input="Deploy the service.")
+    approved = await with_assumption.execute(AssessmentRequest(task="Deploy the service."))
     assert approved.sufficient and approved.assumptions[0].status == "approved"
     print("Standalone: complete, clarified, and explicitly approved tasks are audited.")
 

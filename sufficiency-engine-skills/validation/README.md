@@ -146,7 +146,7 @@ Check that the descriptions send each task to the right skill:
 
 | Task | Skill | Route | Avoids |
 | --- | --- | --- | --- |
-| "Ask for missing details before our assistant deploys." | `sufficiency-engine` | `await engine.execute(input=task)` at task entry with the host's model and clarification callbacks. | Fabricating answers or proceeding while blockers remain. |
+| "Ask for missing details before our assistant deploys." | `sufficiency-engine` | `await engine.execute(AssessmentRequest(task=task))` at task entry with the host's model and clarification callbacks. | Fabricating answers or proceeding while blockers remain. |
 | "Gate our LangGraph supervisor on task readiness." | `sufficiency-engine` | `build_assessment_graph` with the host checkpointer and native `Command` resumes. | Reassessing every tool call or adding a second session store. |
 | "The assessment failed with `provenance_error`." | `sufficiency-engine` | Repair AGXAI delivery and retry the same session. | Disabling audit or replacing it with a no-op sink. |
 | "Store assessment sessions in our database." | `sufficiency-engine-extend` | `PersistenceABC`, the SQLite template, and `check_extensions.py`. | An in-process lock instead of backend atomicity. |

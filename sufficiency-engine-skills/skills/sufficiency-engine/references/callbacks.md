@@ -1,6 +1,6 @@
 # Callbacks, policy, and recovery
 
-Use the public imports `SufficiencyEngine`, `InteractionResponse`, and
+Use the public imports `SufficiencyEngine`, `AssessmentRequest`, `EngineConfig`, `InteractionResponse`, and
 `AnswerSubmission`. The core has no provider SDK. `model_call(messages)` may
 be synchronous or asynchronous and must return the discovery JSON described in
 the engine's prompt, or a supported message with JSON text content.
@@ -24,6 +24,11 @@ an accepted conflicting value, and `cancelled=True` for cancellation. Falsey
 values such as `0` and `[]` are allowed when their declared constraints permit.
 Malformed responses consume the clarification budget.
 
+Synchronous callback timeouts do not stop the worker thread. Outstanding work
+is bounded, retries do not overlap a timed-out synchronous model call, and a
+stuck worker can delay interpreter shutdown. Configure downstream timeouts and
+idempotency, or use process isolation for hard cancellation.
+
 An available reassessment must cite an exact supplied task/answer quote again.
 If it remains unresolved, do not force readiness by changing classification,
 fabricating evidence, or rewriting a requirement under its old key.
@@ -33,7 +38,8 @@ The host must use assessment/session IDs for its own idempotency. An ambiguous
 notification is not automatically replayed.
 
 For an ambiguous standalone interaction, resume with the same task/session,
-`resume=True`, and an explicit `response`. For a required provenance failure,
+`AssessmentRequest(task=task, session_id=session_id, resume=True, response=response)`.
+For a required provenance failure,
 repair the sink and resume the same session to replay its persisted stable
 intent. Never create a new successful assessment merely to conceal the failure.
 Durable recovery requires both durable session state and durable AGXAI

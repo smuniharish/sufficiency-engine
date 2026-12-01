@@ -2,20 +2,85 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from pydantic import (
+    AfterValidator,
     AwareDatetime,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     JsonValue,
+    PlainSerializer,
     StrictBool,
+    TypeAdapter,
+    field_validator,
     model_validator,
 )
+
+from .persistence import _OpaqueIdentifier
+
+type _FrozenJson = (
+    str | int | float | bool | tuple[_FrozenJson, ...] | Mapping[str, _FrozenJson] | None
+)
+_JSON_ADAPTER = TypeAdapter(JsonValue)
+
+
+def _freeze_json(value: _FrozenJson) -> _FrozenJson:
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _freeze_json(item) for key, item in value.items()})
+    if isinstance(value, tuple):
+        return tuple(_freeze_json(item) for item in value)
+    return value
+
+
+def _thaw_json(value: _FrozenJson) -> JsonValue:
+    if isinstance(value, Mapping):
+        return {key: _thaw_json(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw_json(item) for item in value]
+    return value
+
+
+def _validate_answer_values(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {key: _JSON_ADAPTER.validate_python(item) for key, item in value.items()}
+    return value
+
+
+def _freeze_answer_values(value: Mapping[UUID, _FrozenJson]) -> Mapping[UUID, _FrozenJson]:
+    return MappingProxyType({key: _freeze_json(item) for key, item in value.items()})
+
+
+def _serialize_answer_values(value: Mapping[UUID, _FrozenJson]) -> dict[str, JsonValue]:
+    return {str(key): _thaw_json(item) for key, item in value.items()}
+
+
+def _freeze_approvals(value: Mapping[UUID, bool]) -> Mapping[UUID, bool]:
+    return MappingProxyType(dict(value))
+
+
+def _serialize_approvals(value: Mapping[UUID, bool]) -> dict[str, bool]:
+    return {str(key): item for key, item in value.items()}
+
+
+_AnswerValues = Annotated[
+    Mapping[UUID, _FrozenJson],
+    BeforeValidator(_validate_answer_values),
+    AfterValidator(_freeze_answer_values),
+    PlainSerializer(_serialize_answer_values, when_used="json"),
+]
+_Approvals = Annotated[
+    Mapping[UUID, StrictBool],
+    AfterValidator(_freeze_approvals),
+    PlainSerializer(_serialize_approvals, when_used="json"),
+]
 
 
 class FrozenModel(BaseModel):
@@ -36,7 +101,6 @@ class RequirementStatus(StrEnum):
     """What is known about the information for a requirement."""
 
     AVAILABLE = "available"
-    MISSING = "missing"
     ASSUMED = "assumed"
     UNRESOLVED = "unresolved"
     DECLINED = "declined"
@@ -163,8 +227,6 @@ class Requirement(FrozenModel):
     source_evidence_ids: tuple[UUID, ...] = ()
     dependencies: tuple[UUID, ...] = ()
     parent_ids: tuple[UUID, ...] = ()
-    related_ids: tuple[UUID, ...] = ()
-    confidence: float | None = Field(default=None, ge=0, le=1)
     created_at: AwareDatetime = Field(default_factory=_now)
     updated_at: AwareDatetime = Field(default_factory=_now)
 
@@ -201,6 +263,7 @@ class ClarificationQuestion(FrozenModel):
 class Answer(FrozenModel):
     """A submitted answer and its validation outcome."""
 
+    id: UUID = Field(default_factory=uuid4)
     question_id: UUID
     requirement_id: UUID
     value: JsonValue = None
@@ -268,7 +331,7 @@ class AnswerSubmission(FrozenModel):
     """Values and declines for the requirement slots in one question."""
 
     question_id: UUID
-    values: dict[UUID, JsonValue] = Field(default_factory=dict)
+    values: _AnswerValues = Field(default_factory=lambda: MappingProxyType({}))
     declined: tuple[UUID, ...] = ()
     ambiguous: tuple[UUID, ...] = ()
     corrections: tuple[UUID, ...] = ()
@@ -278,8 +341,47 @@ class InteractionResponse(FrozenModel):
     """The host's answers, explicit assumption approvals, or cancellation."""
 
     answers: tuple[AnswerSubmission, ...] = ()
-    assumption_approvals: dict[UUID, StrictBool] = Field(default_factory=dict)
+    assumption_approvals: _Approvals = Field(default_factory=lambda: MappingProxyType({}))
     cancelled: StrictBool = False
+
+
+class AssessmentRequest(FrozenModel):
+    """Serializable, immutable input for a new assessment or a resumed session."""
+
+    task: str
+    session_id: _OpaqueIdentifier | None = None
+    resume: StrictBool = False
+    response: InteractionResponse | None = None
+    source_references: tuple[Annotated[UUID, Field(strict=True)], ...] | None = None
+    preview_only: StrictBool = False
+
+    @field_validator("task")
+    @classmethod
+    def validate_task(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("task must be nonempty text")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("task must be valid UTF-8") from exc
+        return value
+
+    @field_validator("source_references")
+    @classmethod
+    def validate_sources(cls, value: tuple[UUID, ...] | None) -> tuple[UUID, ...] | None:
+        if value is not None and len(set(value)) != len(value):
+            raise ValueError("source references must be unique")
+        return value
+
+    @model_validator(mode="after")
+    def validate_lifecycle(self) -> AssessmentRequest:
+        if self.resume and self.session_id is None:
+            raise ValueError("resuming requires a session ID")
+        if self.preview_only and (self.resume or self.response is not None):
+            raise ValueError("preview_only cannot be combined with resume or response")
+        if self.response is not None and not self.resume:
+            raise ValueError("an explicit response requires resume=True")
+        return self
 
 
 class AssessmentResult(FrozenModel):
@@ -295,6 +397,7 @@ class AssessmentResult(FrozenModel):
     blocking_requirements: tuple[Requirement, ...] = ()
     questions: tuple[ClarificationQuestion, ...] = ()
     answers: tuple[Answer, ...] = ()
+    unresolved_contradictions: tuple[UUID, ...] = ()
     assumptions: tuple[Assumption, ...] = ()
     decisions: tuple[Decision, ...] = ()
     iteration_count: int = Field(default=0, ge=0)
@@ -337,6 +440,7 @@ class AssessmentResult(FrozenModel):
                     self.assumptions,
                     require_optional=self.require_optional,
                     allow_assumptions=self.allow_assumptions,
+                    unresolved_contradictions=self.unresolved_contradictions,
                     limits=Limits(
                         max_requirements=max(256, len(self.requirements)),
                         max_dependency_edges=max(

@@ -2,7 +2,7 @@
 
 Import `build_assessment_graph` from
 `sufficiency_engine.integrations.langgraph` only after installing the extra.
-Compile the returned graph with a checkpointer, or embed the subgraph in a
+Pass a checkpointer when building the graph, or embed the guarded subgraph in a
 parent graph whose checkpointer is authoritative. `InMemorySaver` is a demo
 store; use a durable host checkpointer for restart recovery.
 
@@ -13,8 +13,10 @@ same configured `thread_id`. Validate `readiness` with `AssessmentResult`.
 The adapter separates preparation, audit delivery, interruption, and answer
 application so that native node restart does not repeat interaction-side
 effects before `interrupt()`. Prepared AGXAI intents are checkpointed before
-delivery. Recover a sink failure using its retained `assessment`, same task,
-and same session; do not rediscover a replacement assessment.
+delivery. Recover a sink failure by invoking the same thread with the same task
+and session; the assessment is loaded from the trusted checkpoint, never
+supplied by the caller. Reject caller-supplied assessment/readiness values and
+`Command` updates or redirects.
 
 There is no second standalone session copy. The adapter does not invoke
 `command_call`; the host owns notifications and checkpoint deletion. Serialize

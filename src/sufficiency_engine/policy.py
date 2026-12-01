@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -106,6 +106,7 @@ def apply_blocking_policy(
     *,
     require_optional: bool = False,
     allow_assumptions: bool = False,
+    unresolved_contradictions: Collection[UUID] = (),
     limits: Limits | None = None,
 ) -> tuple[Requirement, ...]:
     """Compute blocking deterministically, including required prerequisites.
@@ -118,13 +119,18 @@ def apply_blocking_policy(
         DependencyError: If the requirement graph or its bounds are invalid.
     """
     by_id = _validate_graph(requirements, limits or Limits())
+    contradictions = set(unresolved_contradictions)
+    if not contradictions.issubset(by_id):
+        raise DependencyError("contradiction references an unknown requirement")
     required: set[UUID] = set()
     pending = [
         requirement.id
         for requirement in requirements
         if requirement.lifecycle not in _INACTIVE
         and (
-            require_optional or requirement.classification is not RequirementClassification.OPTIONAL
+            require_optional
+            or requirement.id in contradictions
+            or requirement.classification is not RequirementClassification.OPTIONAL
         )
     ]
     while pending:
@@ -143,8 +149,9 @@ def apply_blocking_policy(
     }
     evaluated = []
     for requirement in requirements:
-        available = requirement.status is RequirementStatus.AVAILABLE or (
-            requirement.status is RequirementStatus.ASSUMED and requirement.id in approved
+        available = requirement.id not in contradictions and (
+            requirement.status is RequirementStatus.AVAILABLE
+            or (requirement.status is RequirementStatus.ASSUMED and requirement.id in approved)
         )
         evaluated.append(
             requirement.model_copy(

@@ -14,7 +14,7 @@ QUICKSTART_OUTPUT = [
     "Sufficient: True",
     "Clarification rounds: 1",
     "  platform: available, blocking=False",
-    "Audited decisions: 2",
+    "Audited decisions: 4",
 ]
 
 

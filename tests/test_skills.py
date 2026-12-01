@@ -120,7 +120,7 @@ import asyncio, sqlite3, sys
 sys.path[:0] = [{str(skill / "assets")!r}, {str(ROOT / "examples")!r}]
 from quickstart import ask_user, model_call
 from sqlite_store import SQLitePersistence, SQLiteSemanticArchive
-from sufficiency_engine import AGXAIAudit, SessionScope, SufficiencyEngine
+from sufficiency_engine import AGXAIAudit, AssessmentRequest, SessionScope, SufficiencyEngine
 
 async def main():
     path = {str(tmp_path / "store.sqlite3")!r}
@@ -129,7 +129,9 @@ async def main():
         persistence=SQLitePersistence(path),
         audit=AGXAIAudit(archive=SQLiteSemanticArchive(path)),
     )
-    result = await engine.execute(input="Deploy the billing service.", session_id="s1")
+    result = await engine.execute(
+        AssessmentRequest(task="Deploy the billing service.", session_id="s1")
+    )
     assert result.sufficient and result.provenance.decision_ids
     scope = SessionScope(application_id="application", tenant_id="default", session_id="s1")
     assert await SQLitePersistence(path).load(scope) is not None

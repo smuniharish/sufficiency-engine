@@ -1,10 +1,10 @@
 [build-system]
-requires = ["uv_build>=0.13.9,<0.14"]
+requires = ["uv_build>=0.13.10,<0.14"]
 build-backend = "uv_build"
 
 [project]
 name = "sufficiency-engine"
-version = "1.0.2"
+version = "2.0.0"
 description = "Provider-independent task readiness assessment for Python applications."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -42,8 +42,8 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  "agxai>=1.0.3,<2",
-  "pydantic>=2.14.3,<3",
+  "agxai>=2.0.1,<3",
+  "pydantic>=2.14.4,<3",
   "rapidfuzz>=3.14.6,<4",
 ]
 
@@ -55,35 +55,35 @@ Issues = "https://github.com/smuniharish/sufficiency-engine/issues"
 Repository = "https://github.com/smuniharish/sufficiency-engine"
 
 [project.optional-dependencies]
-langgraph = ["langgraph>=1.2.22,<2"]
-observability = ["agxai[otel]>=1.0.3,<2", "opentelemetry-api>=1.45.2,<2"]
+langgraph = ["langgraph>=1.2.24,<2"]
+observability = ["agxai[otel]>=2.0.1,<3", "opentelemetry-api>=1.45.2,<2"]
 
 [dependency-groups]
 bge = ["FlagEmbedding>=1.4.2,<2"]
 docs = [
   "griffe-pydantic>=1.3.2,<2",
   "mkdocstrings-python>=2.0.11,<3",
-  "zensical>=0.1.0,<0.2",
+  "zensical>=0.1.4,<0.2",
 ]
-live = ["openai>=2,<3", "truststore>=0.10,<1"]
+live = ["httpx2>=2.17.0,<3", "openai>=3.60.0,<4", "truststore>=0.10.5,<1"]
 local-integration = [
   "langgraph-checkpoint-postgres>=3,<4",
   "opentelemetry-exporter-otlp-proto-http>=1.45.2,<2",
   "opentelemetry-exporter-prometheus>=0.66b2,<1",
-  "prometheus-client>=0.23",
-  "psycopg[binary,pool]>=3.3.8,<4",
+  "prometheus-client>=0.26.0",
+  "psycopg[binary,pool]>=3.3.9,<4",
 ]
 dev = [
-  "hypothesis>=6.170.14",
-  "langchain-core>=1.8.2,<2",
-  "langgraph>=1.2.22,<2",
+  "hypothesis>=6.170.26",
+  "langchain-core>=1.8.5,<2",
+  "langgraph>=1.2.24,<2",
   "opentelemetry-sdk>=1.45.2,<2",
-  "packaging>=25",
-  "pyrefly>=1.4.1",
+  "packaging>=26.4",
+  "pyrefly>=1.5.0",
   "pytest>=9.2.0",
   "pytest-asyncio>=1.5.0",
   "pytest-cov>=7.1.0",
-  "ruff>=0.17.5",
+  "ruff>=0.17.6",
   "skills-ref>=0.1.1,<1",
 ]
 

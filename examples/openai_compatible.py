@@ -16,7 +16,12 @@ import os
 import openai
 from openai import AsyncOpenAI
 
-from sufficiency_engine import AnswerSubmission, InteractionResponse, SufficiencyEngine
+from sufficiency_engine import (
+    AnswerSubmission,
+    AssessmentRequest,
+    InteractionResponse,
+    SufficiencyEngine,
+)
 from sufficiency_engine.exceptions import TransientModelError
 
 RETRYABLE = (
@@ -61,7 +66,7 @@ async def main(task: str) -> None:
         model_call=make_model_call(client, os.environ["OPENAI_MODEL"]),
         interrupt_call=ask_in_console,
     )
-    result = await engine.execute(input=task)
+    result = await engine.execute(AssessmentRequest(task=task))
     print("\nStatus:", result.status.value)
     print("Sufficient:", result.sufficient)
     for requirement in result.requirements:

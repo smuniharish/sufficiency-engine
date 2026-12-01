@@ -155,29 +155,36 @@ async def deduplicate_questions(
     alone never proves that two questions have the same meaning.
     """
     warnings: list[Diagnostic] = []
-    if embedding_model is not None and questions:
+    candidates = (
+        [
+            (index, other_index)
+            for index, question in enumerate(questions)
+            for other_index in range(index)
+            if _lexical_candidate(question, questions[other_index])
+        ]
+        if embedding_model is not None
+        else []
+    )
+    if embedding_model is not None and candidates:
         try:
+            indices = sorted({index for pair in candidates for index in pair})
             async with asyncio.timeout(timeout):
-                vectors = await embedding_model.embed([question.text for question in questions])
-            if not _vectors_are_valid(vectors, len(questions)):
+                vectors = await embedding_model.embed([questions[index].text for index in indices])
+            if not _vectors_are_valid(vectors, len(indices)):
                 raise ValueError("invalid embedding vectors")
             norms = [math.hypot(*vector) for vector in vectors]
+            positions = {index: position for position, index in enumerate(indices)}
             potential_duplicate = False
-            for index, vector in enumerate(vectors):
-                for other_index, other in enumerate(vectors[:index]):
-                    similarity = sum(
-                        (a / norms[index]) * (b / norms[other_index])
-                        for a, b in zip(vector, other, strict=True)
-                    )
-                    if (
-                        not math.isfinite(similarity)
-                        or not -1.000000001 <= similarity <= 1.000000001
-                    ):
-                        raise ValueError("invalid cosine similarity")
-                    if similarity >= 0.98 and _lexical_candidate(
-                        questions[index], questions[other_index]
-                    ):
-                        potential_duplicate = True
+            for index, other_index in candidates:
+                first, second = positions[index], positions[other_index]
+                similarity = sum(
+                    (a / norms[first]) * (b / norms[second])
+                    for a, b in zip(vectors[first], vectors[second], strict=True)
+                )
+                if not math.isfinite(similarity) or not -1.000000001 <= similarity <= 1.000000001:
+                    raise ValueError("invalid cosine similarity")
+                if similarity >= 0.98:
+                    potential_duplicate = True
             if potential_duplicate:
                 warnings.append(
                     Diagnostic(

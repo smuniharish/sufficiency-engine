@@ -17,7 +17,8 @@ The flow:
    reassessed as ready.
 3. The workers fix `add` and run the project's unit tests. The example checks
    that ordinary worker steps never trigger another assessment.
-4. A separate, new task is assessed explicitly with `engine.execute`.
+4. A separate, new documentation task enters the same host graph on a new
+   thread, is assessed at task entry, and routes to its documentation worker.
 
 <!-- fmt: off -->
 ```python title="examples/supervisor_worker.py"
@@ -30,7 +31,7 @@ Output:
 ```text
 Clarification: What should add(3, 2) return? Answer: 5
 Supervisor: the requested arithmetic fix was verified.
-A separately created independent task was assessed explicitly.
+The independent documentation task entered the graph and was assessed.
 ```
 
 Scripted `langchain-core` chat models stand in for the discovery and worker

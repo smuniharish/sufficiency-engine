@@ -79,10 +79,10 @@ requirements. Without an `interrupt_call`, a task that needs a question ends as
 ## 3. Assess the task
 
 ```python
-from sufficiency_engine import SufficiencyEngine
+from sufficiency_engine import AssessmentRequest, SufficiencyEngine
 
 engine = SufficiencyEngine(model_call=model_call, interrupt_call=ask_user)
-result = await engine.execute(input="Deploy the billing service.")
+result = await engine.execute(AssessmentRequest(task="Deploy the billing service."))
 ```
 
 `execute` discovers requirements, asks, validates the answer, reassesses, and
@@ -94,7 +94,7 @@ Status: sufficient
 Sufficient: True
 Clarification rounds: 1
   platform: available, blocking=False
-Audited decisions: 2
+Audited decisions: 4
 ```
 
 ## 4. Read the result

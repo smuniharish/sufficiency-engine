@@ -10,7 +10,7 @@ the engine validates each proposal and keeps the result as a `Requirement`.
 | --- | --- |
 | `id`, `key` | A stable UUID, and the key the model uses to refer to it across reassessments |
 | `classification` | `mandatory`, `minimum`, or `optional` |
-| `status` | `available`, `missing`, `unresolved`, `assumed`, or `declined` |
+| `status` | `available`, `unresolved`, `assumed`, or `declined` |
 | `lifecycle` | `active`, `satisfied`, `superseded`, or `retired` |
 | `blocking` | Set by the [readiness policy](readiness-policy.md), never by the model |
 | `source_evidence_ids` | The evidence the availability is based on |
@@ -75,8 +75,13 @@ successor keeps its parents in `parent_ids`.
 
 ## Source references
 
-`execute` accepts `source_references`: UUIDs of documents or records the task
+`AssessmentRequest` accepts `source_references`: UUIDs of documents or records the task
 came from. They are recorded as assessment-level references. Because a model
 quote cannot show which source supports a requirement, the engine does not
 attach every source to every requirement. See
 [Provenance](provenance.md#source-references).
+
+Dependencies are cumulative for a requirement's stable identity: reassessment
+may add dependencies but omission does not remove previously recorded ones.
+To change that contract, supersede the requirement with a new key. Successor
+evidence may refer to valid answers from its lineage ancestors.

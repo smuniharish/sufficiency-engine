@@ -4,6 +4,8 @@ A standalone assessment saves its state after every step, so a failure leaves
 a session you can resume. Resume with the **same task text and session ID**
 and `resume=True`. A changed task, or different source references, is
 rejected.
+Omitting `source_references` reuses the saved references. An explicitly empty
+tuple means no references and is rejected if the saved session has any.
 
 ## The interaction callback failed
 
@@ -14,11 +16,15 @@ callback again by itself. Collect the answer through your own channel, then
 resume with an explicit response:
 
 ```python
+from sufficiency_engine import AssessmentRequest
+
 result = await engine.execute(
-    input=task,
-    session_id=session_id,
-    resume=True,
-    response=interaction_response,
+    AssessmentRequest(
+        task=task,
+        session_id=session_id,
+        resume=True,
+        response=interaction_response,
+    )
 )
 ```
 
@@ -40,7 +46,7 @@ A failed provenance write returns a retryable `failed` result with
 the store or archive is healthy again, resume without a response:
 
 ```python
-result = await engine.execute(input=task, session_id=session_id, resume=True)
+result = await engine.execute(AssessmentRequest(task=task, session_id=session_id, resume=True))
 ```
 
 The same records are delivered with the same IDs, and the model is not called

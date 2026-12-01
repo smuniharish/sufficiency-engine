@@ -31,7 +31,7 @@ The skill gives the agent six steps:
 ```text
 1. verify_setup.py passes in the application's environment
 2. model_call is supplied; the engine builds the prompt
-3. engine.execute(input=task) runs once, at the task entry
+3. engine.execute(AssessmentRequest(task=task)) runs once, at the task entry
 4. interrupt_call returns answers using the payload's IDs
 5. the full terminal result is consumed; only the host executes
 6. project tests and verify_setup.py pass again

@@ -1,17 +1,24 @@
 import asyncio
 from datetime import UTC, datetime
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 
 import pytest
 from agxai import Decision as XAIDecision
-from agxai import Evidence, ExecutionContext, Run
+from agxai import Evidence, ExecutionContext, ExplanationContext, StoreFilter
 from hypothesis import given
 from hypothesis import strategies as st
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 
 from sufficiency_engine._state import AssessmentState
 from sufficiency_engine.exceptions import ProvenanceError, SerializationError, SessionConflictError
-from sufficiency_engine.models import Requirement, RequirementClassification
+from sufficiency_engine.models import (
+    Answer,
+    AnswerStatus,
+    ClarificationQuestion,
+    Requirement,
+    RequirementClassification,
+    RequirementStatus,
+)
 from sufficiency_engine.persistence import InMemoryPersistence, SessionScope
 from sufficiency_engine.provenance import AGXAIAudit, InMemorySemanticArchive
 
@@ -27,6 +34,14 @@ def test_assessment_state_round_trips_without_changing_identity(task):
     assert restored == state
     assert restored.assessment_id == state.assessment_id
     assert restored.run_id == state.run_id
+
+
+def test_legacy_state_with_invalid_answers_fails_validation():
+    state = AssessmentState(scope=scope(), task="Deploy").model_dump(mode="json")
+    state.pop("unresolved_contradictions")
+    state["answers"] = None
+    with pytest.raises(ValidationError):
+        AssessmentState.model_validate(state)
 
 
 async def test_storage_is_scoped_revision_checked_and_copy_isolated():
@@ -109,16 +124,23 @@ async def test_real_agxai_artifacts_lineage_explanation_and_idempotent_replay():
     await audit.commit(pending, scope=scope())
     context = pending.execution.context
     artifacts = await audit.archive.list_run(context=context)
-    assert len(artifacts) == len(pending.evidence) + 1
+    assert len(artifacts) == len(pending.evidence) + len(pending.requirement_decisions) + 1
     assert isinstance(await audit.archive.get(pending.evidence[0].id, context=context), Evidence)
     decision = await audit.archive.get(pending.decision.id, context=context)
     assert isinstance(decision, XAIDecision)
     parents = await audit.store.parents(str(pending.decision.id), context=context)
-    assert {link.source_id for link in parents} == set(decision.evidence_ids)
+    assert {link.source_id for link in parents} == {
+        *decision.evidence_ids,
+        *(item.id for item in pending.requirement_decisions),
+    }
     lineage = await audit.store.lineage(str(decision.id), context=context)
     assert len(lineage) == len(pending.links)
-    explanation = await audit.runtime.explain_decision(
-        decision, run=Run(pending.execution, artifacts=list(artifacts))
+    explanation = await audit.runtime.explain(
+        ExplanationContext(
+            execution=pending.execution,
+            decision=decision,
+            evidence=tuple(item for item in artifacts if isinstance(item, Evidence)),
+        )
     )
     assert explanation.context.run_id == context.run_id
     other_tenant = context.model_copy(update={"tenant_id": "other"})
@@ -127,6 +149,163 @@ async def test_real_agxai_artifacts_lineage_explanation_and_idempotent_replay():
     await audit.delete_run(context)
     assert not await audit.archive.list_run(context=context)
     assert not await audit.store.parents(str(decision.id), context=context)
+
+
+async def test_repeated_answer_slots_keep_distinct_stable_evidence_and_validation():
+    audit = AGXAIAudit()
+    assessment_id = uuid4()
+    requirement_id = uuid4()
+    question = ClarificationQuestion(
+        requirement_ids=(requirement_id,), text="Private question", reason="Private reason"
+    )
+    first = Answer(
+        question_id=question.id,
+        requirement_id=requirement_id,
+        value="Private first answer",
+        status=AnswerStatus.VALID,
+    )
+    second = Answer(
+        question_id=question.id,
+        requirement_id=requirement_id,
+        value="Private second answer",
+        status=AnswerStatus.CONTRADICTORY,
+    )
+    first_evidence = uuid5(assessment_id, f"answer-evidence:{first.id}")
+    second_evidence = uuid5(assessment_id, f"answer-evidence:{second.id}")
+    requirement = Requirement(
+        id=requirement_id,
+        key="platform",
+        description="Private requirement",
+        classification=RequirementClassification.MANDATORY,
+        status=RequirementStatus.AVAILABLE,
+        source_evidence_ids=(first_evidence,),
+    )
+    pending = audit.prepare(
+        scope=scope(),
+        run_id=uuid4(),
+        assessment_id=assessment_id,
+        started_at=datetime.now(UTC),
+        step=1,
+        action="insufficient",
+        requirements=[requirement],
+        questions=[question],
+        answers=[first, second],
+        terminal=True,
+    )
+    await audit.commit(pending, scope=scope())
+    await audit.commit(pending, scope=scope())
+    context = pending.execution.context
+    for evidence_id, answer in ((first_evidence, first), (second_evidence, second)):
+        evidence = await audit.archive.get(evidence_id, context=context)
+        assert isinstance(evidence, Evidence) and evidence.source is not None
+        assert evidence.source.source_id == answer.id
+        assert evidence.metadata["validation_status"] == answer.status.value
+    assert first_evidence != second_evidence
+    assert pending.requirement_decisions[0].evidence_ids == (first_evidence,)
+    serialized = pending.model_dump_json()
+    assert "Private" not in serialized
+
+
+def test_audit_rejects_a_question_without_a_known_requirement():
+    audit = AGXAIAudit()
+    question = ClarificationQuestion(requirement_ids=(uuid4(),), text="Question", reason="Reason")
+    with pytest.raises(ProvenanceError, match="unknown requirement"):
+        audit.prepare(
+            scope=scope(),
+            run_id=uuid4(),
+            assessment_id=uuid4(),
+            started_at=datetime.now(UTC),
+            step=0,
+            action="pending",
+            requirements=[],
+            questions=[question],
+            terminal=False,
+        )
+
+
+async def test_provenance_verification_checks_identity_type_and_unrelated_artifacts():
+    audit = AGXAIAudit()
+    pending = intent(audit)
+    await audit.commit(pending, scope=scope())
+    context = pending.execution.context
+    evidence_ids = tuple(item.id for item in pending.evidence)
+    link_ids = tuple(item.id for item in pending.links)
+
+    async def verify(evidence: tuple[UUID, ...], links: tuple[UUID, ...]) -> None:
+        await audit.verify(
+            scope=scope(),
+            run_id=context.run_id,
+            assessment_id=UUID(str(pending.decision.metadata["assessment_id"])),
+            evidence_ids=evidence,
+            decision_ids=(
+                *(item.id for item in pending.requirement_decisions),
+                pending.decision.id,
+            ),
+            link_ids=links,
+            interaction_ids=(),
+            terminal_action="insufficient",
+        )
+
+    with pytest.raises(ProvenanceError, match="incomplete"):
+        await verify(evidence_ids, ())
+    with pytest.raises(ProvenanceError, match="ambiguous"):
+        await verify((pending.decision.id,), link_ids)
+
+    unrelated = pending.evidence[0].model_copy(update={"id": uuid4()})
+    await audit.archive.record(unrelated)
+    await verify(evidence_ids, link_ids)
+
+    duplicate = pending.evidence[0].model_copy(update={"id": pending.decision.id})
+    await audit.archive.record(duplicate)
+    with pytest.raises(ProvenanceError, match="ambiguous"):
+        await verify(evidence_ids, link_ids)
+    await audit.archive.delete_run(context)
+    for artifact in (*pending.evidence, *pending.requirement_decisions, pending.decision):
+        await audit.archive.record(artifact)
+
+    records = [
+        record
+        async for record in audit.store.query(
+            StoreFilter(
+                application_id=context.application_id,
+                tenant_id=context.tenant_id,
+                run_id=context.run_id,
+            )
+        )
+    ]
+    link_id = pending.links[0].id
+    await audit.store.delete_run(context)
+    for record in records:
+        if record.id != link_id:
+            await audit.store.write(record)
+    await audit.store.write(pending.execution.model_copy(update={"id": link_id}))
+    with pytest.raises(ProvenanceError, match="does not match"):
+        await verify(evidence_ids, link_ids)
+
+
+async def test_provenance_verification_surfaces_store_read_failure():
+    class UnavailableArchive(InMemorySemanticArchive):
+        async def list_run(self, *, context):
+            raise RuntimeError("private storage details")
+
+    audit = AGXAIAudit(archive=UnavailableArchive())
+    pending = intent(audit)
+    await audit.commit(pending, scope=scope())
+    with pytest.raises(ProvenanceError, match="verification failed") as raised:
+        await audit.verify(
+            scope=scope(),
+            run_id=pending.execution.context.run_id,
+            assessment_id=UUID(str(pending.decision.metadata["assessment_id"])),
+            evidence_ids=tuple(item.id for item in pending.evidence),
+            decision_ids=(
+                *(item.id for item in pending.requirement_decisions),
+                pending.decision.id,
+            ),
+            link_ids=tuple(item.id for item in pending.links),
+            interaction_ids=(),
+            terminal_action="insufficient",
+        )
+    assert "private" not in str(raised.value)
 
 
 class FlakyArchive(InMemorySemanticArchive):
@@ -220,6 +399,14 @@ async def test_archive_rejects_ambiguous_artifact_ids_within_a_run():
 def test_invalid_audit_configuration_is_rejected(options, error, message):
     with pytest.raises(error, match=message):
         AGXAIAudit(**options)
+
+
+@pytest.mark.parametrize(
+    "timeout", [float("nan"), float("inf"), float("-inf"), True, False, "1", None]
+)
+def test_audit_timeout_must_be_finite_positive_and_not_boolean(timeout):
+    with pytest.raises(ValueError, match="operation_timeout"):
+        AGXAIAudit(operation_timeout=timeout)
 
 
 def test_unsupported_audit_action_is_rejected():

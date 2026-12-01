@@ -1,16 +1,22 @@
 # Errors
 
-Every exception the library raises derives from `SufficiencyError` and carries
-a stable, machine-readable `code`. Import them from
+Engine exceptions derive from `SufficiencyError` and carry a stable,
+machine-readable `code`. Pydantic validates `AssessmentRequest` and
+`EngineConfig` at construction and raises `ValidationError` for invalid fields.
+Import engine exceptions from
 `sufficiency_engine.exceptions`. Most failures during an assessment are returned
 as a failed `AssessmentResult` with the same code rather than raised; see
 [Troubleshooting](../guide/troubleshooting.md).
 
 ```python
-from sufficiency_engine.exceptions import ConfigurationError, SufficiencyError
+from pydantic import ValidationError
+from sufficiency_engine import AssessmentRequest
+from sufficiency_engine.exceptions import ConfigurationError
 
 try:
-    result = await engine.execute(input=task)
+    result = await engine.execute(AssessmentRequest(task=task))
+except ValidationError:
+    reject_invalid_request()
 except ConfigurationError as exc:
     reject_request(exc.code)
 ```

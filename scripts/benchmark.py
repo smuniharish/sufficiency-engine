@@ -17,7 +17,12 @@ import tracemalloc
 from collections.abc import Awaitable, Callable
 from uuid import uuid4
 
-from sufficiency_engine import ClarificationQuestion, EmbeddingModelABC, SufficiencyEngine
+from sufficiency_engine import (
+    AssessmentRequest,
+    ClarificationQuestion,
+    EmbeddingModelABC,
+    SufficiencyEngine,
+)
 from sufficiency_engine._clarification import deduplicate_questions
 from sufficiency_engine.models import Requirement, RequirementClassification, RequirementStatus
 from sufficiency_engine.policy import apply_blocking_policy
@@ -68,7 +73,7 @@ async def benchmark(runs: int) -> dict[str, object]:
     engine = SufficiencyEngine(model_call=model_call)
 
     async def assessment() -> None:
-        assert (await engine.execute(input="Deploy on Linux")).sufficient
+        assert (await engine.execute(AssessmentRequest(task="Deploy on Linux"))).sufficient
 
     await assessment()
 

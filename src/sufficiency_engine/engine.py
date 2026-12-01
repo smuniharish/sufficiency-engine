@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import math
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import TypeVar
 from uuid import UUID, uuid4, uuid5
@@ -15,7 +18,7 @@ from ._callbacks import invoke
 from ._clarification import combine_related_questions, deduplicate_questions, validate_answer
 from ._discovery import DiscoveryResponse, RequirementProposal, discover
 from ._state import AssessmentState
-from .config import EngineConfig, Limits
+from .config import EngineConfig
 from .embedding import EmbeddingModelABC
 from .exceptions import (
     CallbackError,
@@ -32,6 +35,7 @@ from .models import (
     Answer,
     AnswerStatus,
     AnswerSubmission,
+    AssessmentRequest,
     AssessmentResult,
     AssessmentStatus,
     Assumption,
@@ -50,6 +54,7 @@ from .models import (
     RequirementLineage,
     RequirementStatus,
     RiskLevel,
+    _thaw_json,
 )
 from .persistence import InMemoryPersistence, PersistenceABC, SessionClaim, SessionScope
 from .policy import apply_blocking_policy, transition_requirement
@@ -73,11 +78,7 @@ class SufficiencyEngine:
         model_call: Sync or async callback accepting provider-neutral messages.
         interrupt_call: Optional sync or async clarification callback.
         command_call: Optional sync or async terminal-result callback.
-        max_iterations: Maximum interaction/reassessment cycles.
-        max_model_retries: Retries for explicitly transient model failures.
-        require_optional: Whether optional requirements also block readiness.
-        allow_assumptions: Whether safe, explicitly approved assumptions may satisfy requirements.
-        limits: Resource and callback timeout limits.
+        config: Immutable policy, retry, and resource settings.
         persistence: Application-owned session store; defaults to isolated in-memory storage.
         audit: Strict AGXAI integration; defaults to real in-memory AGXAI stores.
         embedding_model: Optional application-owned duplicate-candidate model.
@@ -96,11 +97,7 @@ class SufficiencyEngine:
         model_call: Callable[..., object],
         interrupt_call: Callable[..., object] | None = None,
         command_call: Callable[..., object] | None = None,
-        max_iterations: int = 5,
-        max_model_retries: int = 2,
-        require_optional: bool = False,
-        allow_assumptions: bool = False,
-        limits: Limits | None = None,
+        config: EngineConfig | None = None,
         persistence: PersistenceABC | None = None,
         audit: AGXAIAudit | None = None,
         embedding_model: EmbeddingModelABC | None = None,
@@ -116,14 +113,10 @@ class SufficiencyEngine:
             raise ConfigurationError("command_call must be callable")
         if telemetry_call is not None and not callable(telemetry_call):
             raise ConfigurationError("telemetry_call must be callable")
+        if config is not None and not isinstance(config, EngineConfig):
+            raise ConfigurationError("config must be an EngineConfig")
+        self.config = config if config is not None else EngineConfig()
         try:
-            self.config = EngineConfig(
-                max_iterations=max_iterations,
-                max_model_retries=max_model_retries,
-                require_optional=require_optional,
-                allow_assumptions=allow_assumptions,
-                limits=limits or Limits(),
-            )
             SessionScope(
                 application_id=application_id, tenant_id=tenant_id, session_id="validation"
             )
@@ -144,7 +137,14 @@ class SufficiencyEngine:
         self.embedding_model = embedding_model
         self.application_id = application_id
         self.tenant_id = tenant_id
-        self._lease_seconds = max(60.0, self.config.limits.callback_timeout_seconds * 3)
+        timeout = self.config.limits.callback_timeout_seconds
+        retries = self.config.max_model_retries
+        backoff = sum(min(0.1 * (2**attempt), 1.0) for attempt in range(retries))
+        telemetry_budget = (retries + 2) * timeout if self.telemetry_call is not None else 0.0
+        budget = (retries + 1) * timeout + backoff + telemetry_budget + self.audit.operation_timeout
+        self._lease_seconds = max(60.0, budget * 1.5 + 5.0)
+        if not math.isfinite(self._lease_seconds):
+            raise ConfigurationError("callback timeout is too large for a session lease")
 
     def _scope(self, session_id: str) -> SessionScope:
         try:
@@ -158,13 +158,16 @@ class SufficiencyEngine:
         self, task: str, scope: SessionScope, source_references: tuple[UUID, ...]
     ) -> AssessmentState:
         self._validate_task(task)
+        self._validate_source_references(source_references)
+        return AssessmentState(scope=scope, task=task, source_references=source_references)
+
+    def _validate_source_references(self, source_references: tuple[UUID, ...]) -> None:
         if len(source_references) > self.config.limits.max_requirements:
             raise ConfigurationError("source reference limit exceeded")
         if any(not isinstance(reference, UUID) for reference in source_references):
             raise ConfigurationError("source references must be UUIDs")
         if len(set(source_references)) != len(source_references):
             raise ConfigurationError("source references must be unique")
-        return AssessmentState(scope=scope, task=task, source_references=source_references)
 
     def _validate_task(self, task: str) -> None:
         if not isinstance(task, str) or not task.strip():
@@ -178,13 +181,7 @@ class SufficiencyEngine:
 
     async def execute(
         self,
-        *,
-        input: str,
-        session_id: str | None = None,
-        resume: bool = False,
-        response: InteractionResponse | Mapping[str, object] | None = None,
-        source_references: tuple[UUID, ...] = (),
-        preview_only: bool = False,
+        request: AssessmentRequest,
     ) -> AssessmentResult:
         """Assess a task or resume an existing session.
 
@@ -203,23 +200,20 @@ class SufficiencyEngine:
             PersistenceError: If session state cannot be safely loaded or saved.
             CallbackError: If terminal notification fails or has an ambiguous outcome.
         """
+        if not isinstance(request, AssessmentRequest):
+            raise ConfigurationError("request must be an AssessmentRequest")
+        input = request.task
+        session_id = request.session_id
+        resume = request.resume
+        response = request.response
+        source_references = request.source_references
+        preview_only = request.preview_only
         self._validate_task(input)
-        if not isinstance(preview_only, bool):
-            raise ConfigurationError("preview_only must be a boolean")
-        if preview_only and (resume or response is not None):
-            raise ConfigurationError("preview_only cannot be combined with resume or response")
-        if resume and session_id is None:
-            raise ConfigurationError("resuming requires a session ID")
-        if response is not None and not resume:
-            raise ConfigurationError("an explicit response requires resume=True")
-        scope = self._scope(session_id or uuid4().hex)
+        scope = self._scope(uuid4().hex if session_id is None else session_id)
         if preview_only:
-            return await self._preview(self._new_state(input, scope, source_references))
-        owner = uuid4()
-        claim = await self._persistence_call(
-            self.persistence.acquire(scope, owner, self._lease_seconds)
-        )
-        try:
+            references = () if source_references is None else source_references
+            return await self._preview(self._new_state(input, scope, references))
+        async with self._claimed(scope) as claim:
             stored = await self._persistence_call(self.persistence.load(scope))
             if resume:
                 if stored is None:
@@ -234,13 +228,26 @@ class SufficiencyEngine:
                     raise ConfigurationError("resume input or session scope does not match")
                 if state.deleting:
                     raise PersistenceError("session deletion is pending; retry delete_session")
-                if source_references and source_references != state.source_references:
-                    raise ConfigurationError("resume source references do not match")
+                self._validate_source_references(state.source_references)
+                if source_references is not None:
+                    self._validate_source_references(source_references)
+                    if source_references != state.source_references:
+                        raise ConfigurationError("resume source references do not match")
+                try:
+                    await self._verify_restored_audit(state)
+                except ProvenanceError:
+                    return self._failed_result(
+                        state,
+                        "provenance_error",
+                        "Required saved provenance could not be verified; retry the session.",
+                        retryable=True,
+                    )
                 revision: int | None = stored.revision
             else:
                 if stored is not None:
                     raise SessionConflictError("session already exists")
-                state = self._new_state(input, scope, source_references)
+                references = () if source_references is None else source_references
+                state = self._new_state(input, scope, references)
                 revision = None
                 revision = await self._save(state, revision, claim)
 
@@ -340,10 +347,23 @@ class SufficiencyEngine:
                     )
                 except (ValidationError, ClarificationError):
                     self._reject_response(state)
+                    if state.phase != "finished":
+                        self._prepare_audit(state, "pending", terminal=False)
                     revision = await self._save(state, revision, claim)
                     if state.phase == "finished":
                         supplied = None
                         continue
+                    try:
+                        await self._commit_audit(state)
+                    except ProvenanceError:
+                        return self._failed_result(
+                            state,
+                            "provenance_error",
+                            "Required provenance could not be committed; "
+                            "the session can be resumed.",
+                            retryable=True,
+                        )
+                    revision = await self._save(state, revision, claim)
                     return self._failed_result(
                         state,
                         "clarification_error",
@@ -352,16 +372,11 @@ class SufficiencyEngine:
                     )
                 supplied = None
                 revision = await self._save(state, revision, claim)
-        finally:
-            await self._persistence_call(self.persistence.release(scope, claim))
 
     async def delete_session(self, session_id: str) -> None:
         """Delete a saved session and its AGXAI run; previews and checkpoints are separate."""
         scope = self._scope(session_id)
-        claim = await self._persistence_call(
-            self.persistence.acquire(scope, uuid4(), self._lease_seconds)
-        )
-        try:
+        async with self._claimed(scope) as claim:
             stored = await self._persistence_call(self.persistence.load(scope))
             if stored is None:
                 return
@@ -388,8 +403,6 @@ class SufficiencyEngine:
             await self._persistence_call(
                 self.persistence.delete(scope, expected_revision=revision, claim=claim)
             )
-        finally:
-            await self._persistence_call(self.persistence.release(scope, claim))
 
     async def delete_preview_audit(self, *, session_id: str, run_id: UUID) -> None:
         """Delete one preview's AGXAI run in this engine's application and tenant.
@@ -426,6 +439,47 @@ class SufficiencyEngine:
         except Exception as exc:
             raise PersistenceError("session persistence operation failed") from exc
 
+    @asynccontextmanager
+    async def _claimed(self, scope: SessionScope) -> AsyncGenerator[SessionClaim]:
+        claim = await self._persistence_call(
+            self.persistence.acquire(scope, uuid4(), self._lease_seconds)
+        )
+        owner = asyncio.current_task()
+        assert owner is not None
+        failures: list[PersistenceError] = []
+
+        async def heartbeat() -> None:
+            try:
+                while True:
+                    await asyncio.sleep(self._lease_seconds / 3)
+                    try:
+                        async with asyncio.timeout(self._lease_seconds / 3):
+                            await self._persistence_call(
+                                self.persistence.renew(scope, claim, self._lease_seconds)
+                            )
+                    except TimeoutError as exc:
+                        raise PersistenceError("session lease renewal timed out") from exc
+            except asyncio.CancelledError:
+                raise
+            except PersistenceError as exc:
+                failures.append(exc)
+                owner.cancel()
+
+        renewal = asyncio.create_task(heartbeat())
+        try:
+            try:
+                yield claim
+            finally:
+                renewal.cancel()
+                try:
+                    await asyncio.gather(renewal, return_exceptions=True)
+                finally:
+                    await self._persistence_call(self.persistence.release(scope, claim))
+        except asyncio.CancelledError as exc:
+            if failures:
+                raise failures[0] from exc
+            raise
+
     async def _save(self, state: AssessmentState, revision: int | None, claim: SessionClaim) -> int:
         saved = await self._persistence_call(
             self.persistence.save(
@@ -451,10 +505,27 @@ class SufficiencyEngine:
                 "answer_type": proposals[item.key].answer_type.value,
                 "answer_slot": proposals[item.key].answer_slot,
                 "constraints": proposals[item.key].constraints.model_dump(mode="json"),
+                "evidence_ids": [str(evidence_id) for evidence_id in item.source_evidence_ids],
+                "dependencies": [str(dependency_id) for dependency_id in item.dependencies],
                 "answers": [
                     answer.value
                     for answer in state.answers
                     if answer.requirement_id == item.id and answer.status is AnswerStatus.VALID
+                ],
+                "answer_history": [
+                    {"value": answer.value, "status": answer.status.value}
+                    for answer in state.answers
+                    if answer.requirement_id == item.id
+                ],
+                "questions": [
+                    {"text": question.text, "status": question.status.value}
+                    for question in state.questions
+                    if item.id in question.requirement_ids
+                ],
+                "decisions": [
+                    {"action": decision.action.value, "reason": decision.reason}
+                    for decision in state.decisions
+                    if item.id in decision.requirement_ids
                 ],
             }
             for item in state.requirements
@@ -472,20 +543,21 @@ class SufficiencyEngine:
             raise ModelResponseError("available requirement has an empty evidence quote")
         if quote in state.task:
             return (uuid5(state.assessment_id, "task-input"),)
-        for answer in state.answers:
+        for answer in reversed(state.answers):
             if answer.status is AnswerStatus.VALID and answer.requirement_id in requirement_ids:
                 text = json.dumps(answer.value, ensure_ascii=False, allow_nan=False)
                 if quote in text:
                     return (
                         uuid5(
                             state.assessment_id,
-                            f"answer:{answer.question_id}:{answer.requirement_id}",
+                            f"answer-evidence:{answer.id}",
                         ),
                     )
         raise ModelResponseError("model cited evidence that was not supplied")
 
     def _reconcile(self, state: AssessmentState, response: DiscoveryResponse) -> None:
         existing = {item.key: item for item in state.requirements}
+        prior_by_id = {item.id: item for item in state.requirements}
         prior_proposals = {proposal.key: proposal for proposal in state.proposals}
         prior_keys = set(existing)
         ids = {key: item.id for key, item in existing.items()}
@@ -501,7 +573,17 @@ class SufficiencyEngine:
                     inherited.setdefault(key, set()).update(parent_ids)
         for proposal in response.requirements:
             previous = existing.get(proposal.key)
-            owners = frozenset({ids[proposal.key], *inherited.get(proposal.key, ())})
+            owner_ids = {ids[proposal.key], *inherited.get(proposal.key, ())}
+            pending_owners = list(owner_ids)
+            while pending_owners:
+                owner = prior_by_id.get(pending_owners.pop())
+                if owner is None:
+                    continue
+                for parent_id in owner.parent_ids:
+                    if parent_id not in owner_ids:
+                        owner_ids.add(parent_id)
+                        pending_owners.append(parent_id)
+            owners = frozenset(owner_ids)
             if previous is not None and previous.classification is not proposal.classification:
                 raise ModelResponseError("an existing requirement changed classification")
             if previous is not None:
@@ -524,6 +606,7 @@ class SufficiencyEngine:
             if proposal.conflicts:
                 for quote in proposal.conflicts:
                     self._evidence_for_quote(state, quote, owners)
+                state.unresolved_contradictions.add(ids[proposal.key])
             if previous is None:
                 evidence = ()
                 status = RequirementStatus.UNRESOLVED
@@ -551,7 +634,11 @@ class SufficiencyEngine:
                         evidence = self._evidence_for_quote(
                             state, proposal.evidence_quote or "", owners
                         )
-                        status = RequirementStatus.AVAILABLE
+                        status = (
+                            RequirementStatus.UNRESOLVED
+                            if previous.id in state.unresolved_contradictions
+                            else RequirementStatus.AVAILABLE
+                        )
                     elif status is not RequirementStatus.ASSUMED:
                         status = RequirementStatus.UNRESOLVED
                     if status is RequirementStatus.UNRESOLVED:
@@ -567,6 +654,10 @@ class SufficiencyEngine:
                             )
                             if answer.requirement_id == previous.id
                             and answer.status is AnswerStatus.VALID
+                            and (
+                                proposal.conflicts
+                                or previous.id not in state.unresolved_contradictions
+                            )
                             else answer
                             for answer in state.answers
                         ]
@@ -656,6 +747,11 @@ class SufficiencyEngine:
                 raise ModelResponseError("lineage cannot weaken requirement classification")
             parent_ids = tuple(item.id for item in parent_items)
             successor_ids = tuple(item.id for item in successor_items)
+            contradictory = bool(state.unresolved_contradictions.intersection(parent_ids))
+            if contradictory and not successor_ids:
+                raise ModelResponseError("a contradictory requirement cannot be retired")
+            if contradictory:
+                state.unresolved_contradictions.difference_update(parent_ids)
             for item in parent_items:
                 lifecycle = (
                     RequirementLifecycle.RETIRED
@@ -665,9 +761,17 @@ class SufficiencyEngine:
                 requirements[item.key] = transition_requirement(item, lifecycle)
                 replacements[item.id] = successor_ids
             for item in successor_items:
-                requirements[item.key] = item.model_copy(
-                    update={"parent_ids": tuple(dict.fromkeys((*item.parent_ids, *parent_ids)))}
-                )
+                updates: dict[str, object] = {
+                    "parent_ids": tuple(dict.fromkeys((*item.parent_ids, *parent_ids)))
+                }
+                if contradictory:
+                    state.unresolved_contradictions.add(item.id)
+                    updates.update(
+                        status=RequirementStatus.UNRESOLVED,
+                        lifecycle=RequirementLifecycle.ACTIVE,
+                        source_evidence_ids=(),
+                    )
+                requirements[item.key] = item.model_copy(update=updates)
             state.lineage.append(
                 RequirementLineage(
                     operation=change.operation, parent_ids=parent_ids, successor_ids=successor_ids
@@ -744,12 +848,14 @@ class SufficiencyEngine:
                     state.assumptions,
                     require_optional=self.config.require_optional,
                     allow_assumptions=self.config.allow_assumptions,
+                    unresolved_contradictions=state.unresolved_contradictions,
                     limits=self.config.limits,
                 )
             )
         except SufficiencyError:
             await self._observe(state, "policy", "failed", time.perf_counter() - started)
             raise
+        self._update_question_lifecycle(state)
         await self._observe(state, "policy", "ok", time.perf_counter() - started)
         if not any(
             item.lifecycle in {RequirementLifecycle.ACTIVE, RequirementLifecycle.SATISFIED}
@@ -812,10 +918,10 @@ class SufficiencyEngine:
         proposals = {proposal.key: proposal for proposal in state.proposals}
         pending: list[ClarificationQuestion] = []
         for item in state.requirements:
-            if item.lifecycle is not RequirementLifecycle.ACTIVE or item.status not in {
-                RequirementStatus.MISSING,
-                RequirementStatus.UNRESOLVED,
-            }:
+            if (
+                item.lifecycle is not RequirementLifecycle.ACTIVE
+                or item.status is not RequirementStatus.UNRESOLVED
+            ):
                 continue
             proposal = proposals.get(item.key)
             action = NecessityDecision.MUST_BLOCK if item.blocking else NecessityDecision.NOT_NEEDED
@@ -869,6 +975,34 @@ class SufficiencyEngine:
         )
         return pending_questions
 
+    @staticmethod
+    def _update_question_lifecycle(state: AssessmentState) -> None:
+        requirements = {item.id: item for item in state.requirements}
+        updated: list[ClarificationQuestion] = []
+        for question in state.questions:
+            active = [
+                requirements[requirement_id]
+                for requirement_id in question.requirement_ids
+                if requirement_id in requirements
+                and requirements[requirement_id].lifecycle
+                in {RequirementLifecycle.ACTIVE, RequirementLifecycle.SATISFIED}
+            ]
+            if not active or (
+                question.status in {QuestionStatus.PENDING, QuestionStatus.PARTIALLY_ANSWERED}
+                and not any(item.blocking for item in active)
+            ):
+                question = question.model_copy(update={"status": QuestionStatus.SUPERSEDED})
+            updated.append(question)
+        state.questions = updated
+        open_ids = {
+            question.id
+            for question in updated
+            if question.status in {QuestionStatus.PENDING, QuestionStatus.PARTIALLY_ANSWERED}
+        }
+        state.pending_question_ids = [
+            question_id for question_id in state.pending_question_ids if question_id in open_ids
+        ]
+
     def _question_or_assumption(
         self, state: AssessmentState, item: Requirement, proposal: RequirementProposal
     ) -> tuple[NecessityDecision, ClarificationQuestion | None, Assumption | None]:
@@ -881,6 +1015,7 @@ class SufficiencyEngine:
             previous = next((a for a in state.assumptions if a.id == assumption_id), None)
             safe = (
                 self.config.allow_assumptions
+                and item.id not in state.unresolved_contradictions
                 and candidate.risk is RiskLevel.LOW
                 and candidate.reversible
                 and validate_answer(
@@ -978,6 +1113,14 @@ class SufficiencyEngine:
             requirements=state.requirements,
             terminal=terminal,
             source_references=state.source_references,
+            questions=state.questions,
+            answers=state.answers,
+            decisions=state.decisions,
+            previous_requirement_decisions=state.requirement_decision_ids,
+            previous_aggregate_id=state.decision_ids[-1] if state.decision_ids else None,
+            audited_interaction_ids=state.audited_interaction_ids,
+            rejected_response_steps=state.rejected_response_steps,
+            previous_sequence=state.audit_sequence,
         )
 
     def _prepare_terminal(self, state: AssessmentState, status: AssessmentStatus) -> None:
@@ -990,6 +1133,17 @@ class SufficiencyEngine:
         # Both callers (execute and the LangGraph audit node) check pending_audit first.
         if intent is None:  # pragma: no cover
             raise SerializationError("session has no pending audit intent")
+        requirement_decisions: dict[UUID, UUID] = {}
+        for decision in intent.requirement_decisions:
+            requirement_id = decision.metadata.get("requirement_id")
+            if not isinstance(requirement_id, str):
+                raise SerializationError("audit decision has no requirement identifier")
+            try:
+                requirement_decisions[UUID(requirement_id)] = decision.id
+            except ValueError as exc:
+                raise SerializationError(
+                    "audit decision has an invalid requirement identifier"
+                ) from exc
         started = time.perf_counter()
         try:
             state.warnings.extend(await self.audit.commit(intent, scope=state.scope))
@@ -1014,8 +1168,23 @@ class SufficiencyEngine:
         state.evidence_ids = list(
             dict.fromkeys((*state.evidence_ids, *(e.id for e in intent.evidence)))
         )
-        state.decision_ids = list(dict.fromkeys((*state.decision_ids, intent.decision.id)))
+        state.decision_ids = list(
+            dict.fromkeys(
+                (
+                    *state.decision_ids,
+                    *(decision.id for decision in intent.requirement_decisions),
+                    intent.decision.id,
+                )
+            )
+        )
+        state.requirement_decision_ids.update(requirement_decisions)
         state.link_ids = list(dict.fromkeys((*state.link_ids, *(link.id for link in intent.links))))
+        state.audited_interaction_ids.update(
+            event.id for event in intent.events if event.event_type == "interrupt"
+        )
+        state.audit_sequence = max(
+            state.audit_sequence, *(event.sequence for event in intent.events)
+        )
         state.pending_audit = None
         if state.phase == "finished":
             if state.terminal_status is None:
@@ -1027,6 +1196,43 @@ class SufficiencyEngine:
                 max(0.0, (datetime.now(UTC) - state.started_at).total_seconds()),
             )
             state.result = self._result(state, state.terminal_status)
+
+    async def _verify_restored_audit(self, state: AssessmentState) -> None:
+        if state.result is not None:
+            references = state.result.provenance
+            if (
+                state.phase != "finished"
+                or state.result.status != state.terminal_status
+                or state.result.assessment_id != state.assessment_id
+                or state.result.session_id != state.scope.session_id
+                or references is None
+                or references.run_id != state.run_id
+                or references.evidence_ids != tuple(state.evidence_ids)
+                or references.decision_ids != tuple(state.decision_ids)
+                or references.link_ids != tuple(state.link_ids)
+            ):
+                raise ProvenanceError("saved result does not match its provenance references")
+        if not state.decision_ids and state.pending_audit is not None:
+            return
+        if not state.decision_ids and state.phase == "discover" and not state.iterations:
+            return
+        terminal_action = (
+            state.terminal_status.value
+            if state.phase == "finished"
+            and state.pending_audit is None
+            and state.terminal_status is not None
+            else None
+        )
+        await self.audit.verify(
+            scope=state.scope,
+            run_id=state.run_id,
+            assessment_id=state.assessment_id,
+            evidence_ids=state.evidence_ids,
+            decision_ids=state.decision_ids,
+            link_ids=state.link_ids,
+            interaction_ids=state.audited_interaction_ids,
+            terminal_action=terminal_action,
+        )
 
     async def _observe(
         self,
@@ -1065,19 +1271,27 @@ class SufficiencyEngine:
                 )
 
     def _payload(self, state: AssessmentState) -> ClarificationPayload:
+        requirements = {item.id: item for item in state.requirements}
+        questions = []
+        for question in state.questions:
+            if question.id not in state.pending_question_ids or question.status not in {
+                QuestionStatus.PENDING,
+                QuestionStatus.PARTIALLY_ANSWERED,
+            }:
+                continue
+            if not set(question.requirement_ids).issubset(requirements):
+                raise ClarificationError("question references an unknown requirement")
+            requirement_ids = tuple(
+                requirement_id
+                for requirement_id in question.requirement_ids
+                if requirements[requirement_id].blocking
+            )
+            if requirement_ids:
+                questions.append(question.model_copy(update={"requirement_ids": requirement_ids}))
         return ClarificationPayload(
             assessment_id=state.assessment_id,
             session_id=state.scope.session_id,
-            questions=tuple(
-                question
-                for question in state.questions
-                if question.id in state.pending_question_ids
-                and question.status in {QuestionStatus.PENDING, QuestionStatus.PARTIALLY_ANSWERED}
-                and any(
-                    requirement.id in question.requirement_ids and requirement.blocking
-                    for requirement in state.requirements
-                )
-            ),
+            questions=tuple(questions),
             requirements=tuple(state.requirements),
             assumptions=tuple(
                 assumption
@@ -1103,8 +1317,6 @@ class SufficiencyEngine:
             raise ClarificationError("unknown assumption approval")
         for answer in response.answers:
             valid_ids = set(questions[answer.question_id].requirement_ids)
-            if not valid_ids.issubset({item.id for item in state.requirements}):
-                raise ClarificationError("question references an unknown requirement")
             provided = set(answer.values)
             declined = set(answer.declined)
             ambiguous = set(answer.ambiguous)
@@ -1142,6 +1354,7 @@ class SufficiencyEngine:
 
     def _reject_response(self, state: AssessmentState) -> None:
         state.iterations += 1
+        state.rejected_response_steps.append(state.iterations)
         state.warnings.append(
             Diagnostic(
                 code="clarification_error",
@@ -1156,18 +1369,19 @@ class SufficiencyEngine:
     ) -> None:
         outcomes: list[AnswerStatus] = []
         for requirement_id in question.requirement_ids:
+            answer_id = uuid5(state.assessment_id, f"answer-record:{len(state.answers)}")
             if requirement_id in submission.declined:
                 status, value, reason = AnswerStatus.DECLINED, None, None
                 self._set_requirement(state, requirement_id, RequirementStatus.DECLINED)
             elif requirement_id in submission.ambiguous:
                 status, value, reason = (
                     AnswerStatus.AMBIGUOUS,
-                    submission.values.get(requirement_id),
+                    _thaw_json(submission.values.get(requirement_id)),
                     "Answer is ambiguous.",
                 )
                 self._set_requirement(state, requirement_id, RequirementStatus.UNRESOLVED)
             elif requirement_id in submission.values:
-                value = submission.values[requirement_id]
+                value = _thaw_json(submission.values[requirement_id])
                 reason = validate_answer(
                     value,
                     question.expected_type,
@@ -1181,29 +1395,30 @@ class SufficiencyEngine:
                     if answer.requirement_id == requirement_id
                     and answer.status is AnswerStatus.VALID
                 ]
-                if (
-                    status is AnswerStatus.VALID
-                    and previous
-                    and json.dumps(previous[-1].value, sort_keys=True)
-                    != json.dumps(value, sort_keys=True)
-                ):
-                    if requirement_id not in submission.corrections:
-                        status, reason = (
-                            AnswerStatus.CONTRADICTORY,
-                            "Answer conflicts with a prior answer.",
-                        )
-                        self._set_requirement(state, requirement_id, RequirementStatus.UNRESOLVED)
-                    else:
-                        state.answers = [
-                            answer.model_copy(update={"status": AnswerStatus.CONTRADICTORY})
-                            if answer in previous
-                            else answer
-                            for answer in state.answers
-                        ]
-                if status is AnswerStatus.VALID:
-                    evidence_id = uuid5(
-                        state.assessment_id, f"answer:{question.id}:{requirement_id}"
+                if status is AnswerStatus.VALID and requirement_id in submission.corrections:
+                    state.unresolved_contradictions.discard(requirement_id)
+                    state.answers = [
+                        answer.model_copy(update={"status": AnswerStatus.CONTRADICTORY})
+                        if answer in previous
+                        else answer
+                        for answer in state.answers
+                    ]
+                elif status is AnswerStatus.VALID and (
+                    requirement_id in state.unresolved_contradictions
+                    or (
+                        previous
+                        and json.dumps(previous[-1].value, sort_keys=True)
+                        != json.dumps(value, sort_keys=True)
                     )
+                ):
+                    status, reason = (
+                        AnswerStatus.CONTRADICTORY,
+                        "Answer conflicts with a prior answer.",
+                    )
+                    state.unresolved_contradictions.add(requirement_id)
+                    self._set_requirement(state, requirement_id, RequirementStatus.UNRESOLVED)
+                if status is AnswerStatus.VALID:
+                    evidence_id = uuid5(state.assessment_id, f"answer-evidence:{answer_id}")
                     self._set_requirement(
                         state,
                         requirement_id,
@@ -1216,6 +1431,7 @@ class SufficiencyEngine:
             outcomes.append(status)
             state.answers.append(
                 Answer(
+                    id=answer_id,
                     question_id=question.id,
                     requirement_id=requirement_id,
                     value=value,
@@ -1299,6 +1515,7 @@ class SufficiencyEngine:
             blocking_requirements=tuple(item for item in state.requirements if item.blocking),
             questions=tuple(state.questions),
             answers=tuple(state.answers),
+            unresolved_contradictions=tuple(sorted(state.unresolved_contradictions, key=str)),
             assumptions=tuple(state.assumptions),
             decisions=tuple(state.decisions),
             iteration_count=state.iterations,

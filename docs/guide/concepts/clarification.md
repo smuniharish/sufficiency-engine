@@ -13,10 +13,9 @@ Use the per-call `preview_only` flag to inspect questions before deciding whethe
 to start an interactive assessment:
 
 ```python
-result = await engine.execute(
-    input="Plan a customer workshop",
-    preview_only=True,
-)
+from sufficiency_engine import AssessmentRequest
+
+result = await engine.execute(AssessmentRequest(task="Plan a customer workshop", preview_only=True))
 
 print("Ready:", result.sufficient)
 for question in result.questions:
@@ -60,7 +59,7 @@ waive it. A blocker that no user answer can resolve remains in
   only; the preview has its own assessment and audit identities and does not
   modify an existing session with that ID.
 - A preview cannot be resumed or accept answers. Combining it with `resume=True`
-  or a `response` raises `ConfigurationError`. Start a separate ordinary
+  or a `response` raises Pydantic `ValidationError`. Start a separate ordinary
   assessment to collect answers later; discovery and question IDs may differ.
 - Failures never establish readiness. If AGXAI delivery fails, the result is
   `failed` with `provenance_error`. There is no saved intent to resume; a new
@@ -104,7 +103,8 @@ session deletion cannot discover them.
 The flag defaults to `False`. Ordinary execution continues to ask only blocking
 questions and retains its existing callback and recovery behavior. The
 `build_assessment_graph` adapter keeps its existing interrupt/resume contract;
-to preview in a graph, explicitly call `execute(preview_only=True)` from an
+to preview in a graph, explicitly call `execute(AssessmentRequest(...,
+preview_only=True))` from an
 application-owned node.
 
 ## The interaction callback
@@ -160,7 +160,10 @@ falsy.
 
 Replacing a previously accepted answer that conflicts with a new one requires
 listing its requirement ID in `corrections`. Declined questions are never asked
-again.
+again. An unresolved contradiction cannot be made available just because the
+model later claims the old answer is supported; an explicit valid correction
+resolves it. An unresolved contradiction blocks readiness even when its
+requirement is optional, including its transitive prerequisites.
 
 ## Reassessment
 

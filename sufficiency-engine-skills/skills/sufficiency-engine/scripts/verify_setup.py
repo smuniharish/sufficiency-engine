@@ -9,6 +9,7 @@ from importlib.metadata import version
 
 from sufficiency_engine import (
     AnswerSubmission,
+    AssessmentRequest,
     AssessmentResult,
     ClarificationPayload,
     InteractionResponse,
@@ -64,8 +65,8 @@ def require(condition: bool, message: str) -> None:
 
 async def verify(langgraph: bool) -> list[str]:
     engine = SufficiencyEngine(model_call=model, interrupt_call=answer)
-    complete = await engine.execute(input="Deploy Linux")
-    clarified = await engine.execute(input="Deploy")
+    complete = await engine.execute(AssessmentRequest(task="Deploy Linux"))
+    clarified = await engine.execute(AssessmentRequest(task="Deploy"))
     require(complete.sufficient and clarified.sufficient, "offline readiness failed")
     require(clarified.iteration_count == 1, "clarification lifecycle failed")
     require(clarified.provenance is not None, "mandatory provenance is missing")

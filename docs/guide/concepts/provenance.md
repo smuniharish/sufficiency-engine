@@ -14,14 +14,26 @@ for clarification and when it reaches a terminal outcome.
 | AGXAI record | Contents |
 | --- | --- |
 | `Execution` | Running, completed, cancelled, or failed |
-| Canonical events | Execution started, and completed or failed |
-| `Evidence` | Opaque references to the task input, accepted answers, and application source references |
-| `Decision` | The selected action (`pending` or the terminal status) with requirement and blocking counts |
-| `ProvenanceLink` | A `considered` link from each piece of evidence to the decision |
+| Canonical events | Execution lifecycle and clarification creation/answer-validation interactions |
+| `Evidence` | Opaque references to the task input, answers, and application source references |
+| `Decision` | Deterministic requirement-level decisions and rationale, plus aggregate readiness |
+| `ProvenanceLink` | Requirement, supporting evidence, clarification, answer, reassessment, and aggregate relationships |
 
 Records contain stable IDs and counts, never the raw task or answer text. The
 result's `provenance` field holds the AGXAI run, evidence, decision, and link
 IDs, so you can look the records up in your stores.
+
+The archive can be queried by artifact ID or run; requirement decisions carry
+the assessment and requirement IDs in metadata. AGXAI links can be queried by
+requirement, question, evidence, or decision ID. Answer evidence has a distinct
+stable ID for each submission, and interaction events record validation
+outcomes without answer values.
+
+On resume, the engine verifies saved evidence, decisions, links, interactions,
+and the execution against the scoped AGXAI stores. An absent, inconsistent,
+or unavailable record produces a retryable `provenance_error` rather than a
+cached sufficient result. Restore both the session/checkpoint and its AGXAI
+records before retrying.
 
 ![Provenance delivery through the audit outbox](../../assets/diagrams/provenance-flow.png){ .diagram }
 
@@ -68,7 +80,9 @@ Pass UUIDs of the documents or records a task came from as
 `source_references`:
 
 ```python
-result = await engine.execute(input=task, source_references=(ticket_id,))
+from sufficiency_engine import AssessmentRequest
+
+result = await engine.execute(AssessmentRequest(task=task, source_references=(ticket_id,)))
 ```
 
 Each becomes an `application_reference` evidence record linked to the
@@ -83,3 +97,10 @@ AGXAI owns lineage and explainability. Query its store and semantic archive to
 inspect relationships, or attach an AGXAI observability provider with
 `AGXAIAudit(observer=...)` to emit its events next to your traces. Traces are
 useful for correlation, but they are not an audit store.
+
+AGXAI 2.0's runtime-owned `record_*` methods generate their own IDs. To replay
+an outbox with stable IDs, the adapter writes validated AGXAI models through
+the public `ProvenanceStore.write` and `XAIPlugin.record` contracts. Those
+direct calls do not apply runtime sanitization, so this adapter constructs only
+fixed policy text, status values, IDs, and counts; task, question, model
+rationale, and answer text are never included in those records.
