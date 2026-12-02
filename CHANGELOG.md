@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Documentation
+
+- Point the README and documentation links at the hosted `stable` version, and
+  the 1.x documentation at `v1.0.2`, instead of the development `latest` build.
+- List RapidFuzz in the supported dependency versions.
+- Sync the extras and groups CI installs before the release checklist's local
+  checks, which otherwise fail on a fresh clone.
+
 ## 2.0.0
 
 This is a breaking release. Finish or retain 1.x sessions with a 1.x deployment;

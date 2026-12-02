@@ -28,11 +28,11 @@ checkpoints rather than migrating them; see
 `>=2,<3` constraint keeps the installer from selecting a 1.x release whose API
 does not match these pages.
 
-If you use 1.x, read the documentation for the release you run. The 1.0.2
-documentation is the `docs` directory of its
-[release commit](https://github.com/smuniharish/sufficiency-engine/tree/790bb1ad63256c53312a32a9e1cd627dee323694/docs),
-and the [version list](../project/compatibility.md#documentation-versions)
-explains which hosted version to read.
+If you use 1.x, read the documentation for the release you run: the 1.0.2
+documentation is hosted as
+[`v1.0.2`](https://sufficiency-engine.readthedocs.io/en/v1.0.2/), and the
+[version list](../project/compatibility.md#documentation-versions) explains
+which hosted version to read.
 
 ## From source
 
