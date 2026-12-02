@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 from agxai import (
     AttributionResult,
@@ -16,6 +17,7 @@ from agxai import (
     ExecutionContext,
     Explanation,
     PolicyDecision,
+    ProvenanceStore,
     StoreFilter,
 )
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
@@ -115,13 +117,16 @@ class PostgresArchive(SemanticArchiveABC):
             )
 
 
-def load_agxai_store(path: Path):
+def load_agxai_store(path: Path) -> Any:
     spec = importlib.util.spec_from_file_location("agxai_postgres_example", path)
     if spec is None or spec.loader is None:
         raise RuntimeError("AGXAI PostgreSQL example is unavailable")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.PostgresProvenanceStore
+    store = getattr(module, "PostgresProvenanceStore", None)
+    if not (isinstance(store, type) and issubclass(store, ProvenanceStore)):
+        raise RuntimeError("AGXAI example no longer exports a PostgresProvenanceStore")
+    return store
 
 
 async def main(args):

@@ -83,3 +83,22 @@ sessions written by a newer version are rejected by an older one.
 Assessment records are written through AGXAI's public API. Their format follows
 AGXAI's own compatibility policy; see the
 [AGXAI documentation](https://agxai.readthedocs.io/).
+
+## Documentation versions
+
+Read the Docs builds this site from `.readthedocs.yaml`. Which repository
+revision each hosted version shows is set in the Read the Docs dashboard, not
+in the repository:
+
+| Hosted version | Source | Describes |
+| --- | --- | --- |
+| `latest` | the `main` branch | The current development line, which may be ahead of PyPI |
+| `stable` | the highest version tag, once one is activated | The newest published release |
+| `vX.Y.Z` | the release tag | That release only |
+
+The 1.x releases were published without tags, so no 1.x version is hosted yet,
+and links on the 1.x PyPI pages open `latest`. The 1.0.2 sdist on PyPI matches
+commit `790bb1ad63256c53312a32a9e1cd627dee323694`; its documentation is
+[in the repository](https://github.com/smuniharish/sufficiency-engine/tree/790bb1ad63256c53312a32a9e1cd627dee323694/docs).
+The maintainer steps that publish `v1.0.2` and `stable` are in
+[Releasing](releasing.md#read-the-docs-versions).

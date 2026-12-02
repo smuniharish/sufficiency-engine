@@ -11,9 +11,42 @@ pages link to each distribution's metadata and source repository.
 
 ## Advisory and license snapshot
 
-On 2026-12-01, an OSV query of the 156 locked third-party package versions
-returned no matching advisories. This is a point-in-time database check, not a
-guarantee that the dependencies are vulnerability-free.
+`scripts/audit_dependencies.py` makes the advisory check reproducible. It runs
+`uv audit` against `uv.lock`, covering every locked third-party package
+(transitive dependencies included) in all extras and dependency groups, and
+queries the [OSV](https://osv.dev/) API for the `PyPI` ecosystem with the exact
+locked versions. The CI quality job runs it on every push.
+
+```bash
+uv run python scripts/audit_dependencies.py --output dependency-audit.json
+```
+
+The JSON record lists the scan timestamp, the SHA-256 of `uv.lock`, the scanner
+and its version, the advisory service, the number of packages scanned, the
+vulnerabilities and adverse statuses found, and one status:
+
+| Status | Exit code | Meaning |
+| --- | ---: | --- |
+| `no_known_advisories` | 0 | Every locked package was checked; OSV has no matching advisory. |
+| `vulnerabilities_found` / `adverse_statuses_found` | 1 | At least one finding is listed in `findings`, or uv reported a package as deprecated or quarantined. |
+| `incomplete` | 2 | The evidence does not cover every locked package, or the scanner output is malformed. |
+| `unavailable` | 3 | uv or the OSV service could not be reached; `vulnerabilities` is `null`. |
+
+A failed or incomplete scan is never reported as zero findings. `uv audit`
+follows OSV pagination, but it reports a clean result when OSV returns fewer
+results than queries, so the script also runs one strict OSV `querybatch` sweep
+over the same packages. The scan counts as complete only if every query
+receives a result and both sources agree on the advisories. `uv audit` and its
+JSON output are preview features in uv 0.13; a schema change makes the scan
+`incomplete`. Behind a TLS-inspecting proxy, set `UV_SYSTEM_CERTS=1` for uv.
+
+Most recent local run: on 2026-12-02 (`uv 0.13.6`), all 156 locked third-party
+packages were checked (`uv.lock` SHA-256
+`067d2592b025c3777d5a45036f3cbb4b3ff727d77ae58b3f243ddd8f5e945463`), and the
+status was `no_known_advisories`. This is a point-in-time database check, not
+a guarantee that the dependencies are vulnerability-free: OSV only knows about
+advisories that have been published and correctly attributed to package
+versions.
 
 Core runtime dependency metadata identifies Apache-2.0, MIT, and PSF-2.0
 licenses. Optional and development dependencies have additional obligations:
@@ -77,6 +110,15 @@ and platform actually used; this metadata review is not legal advice.
 - AGXAI 2.0.1 marks failed run startups as failed and persists a terminal
   execution before finalizing run state. Its published changelog contains no
   public API changes from 2.0.0.
+- The PostgreSQL recovery job loads `PostgresProvenanceStore` from AGXAI's
+  `examples/postgres_store.py`, which is not part of the AGXAI distribution. CI
+  and `scripts/run_postgres_recovery.py` pin AGXAI commit
+  `da417896763e47adc78a41ed0bb1f51ebee0db47`, whose source tree matches the
+  published `agxai-2.0.1` sdist. The previous pin, `1cf60e96`, was 13 commits
+  older and declared AGXAI 1.0.2; between the two, only the example's `main()`
+  changed, to the 2.0 typed inputs. The store class is unchanged. A test keeps
+  both pins identical, and the fixture fails if the example stops exporting a
+  `ProvenanceStore` subclass.
 - The reviewed PyPI metadata and project release histories show recent
   maintenance for the declared dependencies. Release recency is evidence of
   publication activity, not a guarantee of support or security.

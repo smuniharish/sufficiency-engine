@@ -75,13 +75,19 @@ the conversation, the workflow, and the task itself.
 ## Installation
 
 ```bash
-pip install sufficiency-engine                 # core
-pip install "sufficiency-engine[langgraph]"    # with the LangGraph integration
+pip install "sufficiency-engine>=2,<3"                 # core
+pip install "sufficiency-engine[langgraph]>=2,<3"      # with the LangGraph integration
 ```
 
-Or with [uv](https://docs.astral.sh/uv/): `uv add sufficiency-engine`. The core
+Or with [uv](https://docs.astral.sh/uv/): `uv add "sufficiency-engine>=2,<3"`. The core
 depends only on AGXAI, Pydantic, and RapidFuzz; it does not install a model
 provider.
+
+This README and the hosted `latest` documentation describe 2.x, which changes
+the 1.x API and stored session format; see
+[Compatibility](https://sufficiency-engine.readthedocs.io/en/latest/project/compatibility/).
+The 1.0.2 documentation is in the
+[release commit](https://github.com/smuniharish/sufficiency-engine/tree/790bb1ad63256c53312a32a9e1cd627dee323694/docs).
 
 Optional extras:
 

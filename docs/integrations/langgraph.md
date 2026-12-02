@@ -5,7 +5,7 @@ assesses a task once, at task entry, and pauses with a LangGraph `interrupt`
 when it needs answers. Your graph routes on the result.
 
 ```bash
-pip install "sufficiency-engine[langgraph]"
+pip install "sufficiency-engine[langgraph]>=2,<3"
 ```
 
 ![LangGraph task-entry subgraph](../assets/diagrams/langgraph-integration.png){ .diagram }

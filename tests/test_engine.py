@@ -3062,6 +3062,44 @@ async def test_integrity_key_detects_rollback_to_an_earlier_sealed_state():
     assert replayed.errors[-1].code == "provenance_error"
 
 
+@pytest.mark.parametrize("tenant", ["tenant-a", "tenant-b"])
+async def test_sealed_state_cannot_be_substituted_into_another_tenant_or_session(tenant):
+    calls = []
+
+    async def model(messages):
+        calls.append(messages)
+        return {"requirements": [proposal(status="available", evidence_quote="Linux")]}
+
+    source = SufficiencyEngine(model_call=model, tenant_id="tenant-a", integrity_key=KEY)
+    victim = SufficiencyEngine(
+        model_call=model,
+        tenant_id=tenant,
+        persistence=source.persistence,
+        audit=source.audit,
+        integrity_key=KEY,
+    )
+    await source.execute(AssessmentRequest(task="Linux", session_id="attacker"))
+    await victim.execute(AssessmentRequest(task="Linux", session_id="victim"))
+    stolen = await source.persistence.load(source._scope("attacker"))
+    assert stolen is not None
+    scope = victim._scope("victim")
+    rebound = {**stolen.state, "scope": scope.model_dump(mode="json")}
+    request = AssessmentRequest(task="Linux", session_id="victim", resume=True)
+    calls.clear()
+    for state, error, message in (
+        (stolen.state, ConfigurationError, "session scope does not match"),
+        (rebound, SerializationError, "integrity check failed"),
+    ):
+        claim = await victim.persistence.acquire(scope, uuid4(), 60)
+        current = await victim.persistence.load(scope)
+        assert current is not None
+        await victim.persistence.save(scope, state, expected_revision=current.revision, claim=claim)
+        await victim.persistence.release(scope, claim)
+        with pytest.raises(error, match=message):
+            await victim.execute(request)
+    assert calls == []
+
+
 @pytest.mark.parametrize("moment", ["before-write", "after-write"])
 async def test_agxai_writes_are_fenced_by_the_session_lease(moment, monkeypatch):
     class LosingPersistence(InMemoryPersistence):

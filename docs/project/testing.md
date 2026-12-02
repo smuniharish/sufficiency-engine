@@ -137,8 +137,15 @@ image is missing, stale, or has no source.
 uv lock --check
 uv build
 uv run python scripts/check_distribution.py
+uv run python scripts/audit_dependencies.py
 ```
 
 `check_distribution.py` compares the built wheel and source distribution with
-`pyproject.toml`: name, version, Python range, author, license, dependencies,
-and the files each archive must contain.
+`pyproject.toml`, the only source of the expected values: name, version,
+summary, Python range, authors and author emails, license expression and files,
+keywords, classifiers, project URLs, extras, dependencies, and the files each
+archive must contain.
+
+`audit_dependencies.py` checks every locked package against OSV and fails
+unless the scan is complete and finds no known advisories; see
+[Dependency audit](dependencies.md#advisory-and-license-snapshot).
