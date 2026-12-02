@@ -46,29 +46,21 @@ documentation is built by Read the Docs from `.readthedocs.yaml`.
 
 ## Read the Docs versions
 
-The repository's `.readthedocs.yaml` only defines how a revision is built. Version
-activation and the default version are dashboard settings, and the repository
-cannot verify them. On 2026-12-02 the project's public Read the Docs API
-reported a single active version, `latest` (branch `main`), as the default; no
-`stable` version existed. So the 1.0.2 PyPI page, whose links all point to
-`latest`, opens the 2.x documentation.
+The repository's `.readthedocs.yaml` only defines how a revision is built;
+version activation and the default version are dashboard settings. On
+2026-12-02, tag `v1.0.2` was pushed to the commit matching the published 1.0.2
+sdist (`790bb1ad63256c53312a32a9e1cd627dee323694`). Read the Docs activated it
+as `stable`, and build 36318911 completed successfully. The public project API
+still reports `latest` as the default, so the root URL continues to open the
+development documentation until the default is changed.
 
-Do these steps once, in order. They need repository push access and the Read
-the Docs project's admin rights:
+The remaining dashboard action requires Read the Docs project admin access:
 
-1. Tag the commit that matches the published 1.0.2 sdist and push the tag:
-
-    ```bash
-    git tag v1.0.2 790bb1ad63256c53312a32a9e1cd627dee323694
-    git push origin v1.0.2
-    ```
-
-2. In **Versions**, activate `v1.0.2`, wait for it to build, and confirm that
-   `stable` now resolves to it.
-3. In **Settings → Default version**, choose `stable`, so that the site root opens
-   the newest published release, not the development branch.
-4. In **Settings → Addons → Notifications**, keep notifications enabled for
-   `latest` and for non-stable versions, so pages built from `main` are marked
-   as a development version.
-5. After publishing 2.0.0, tag and activate `v2.0.0`, then confirm that `stable`
-   moved to it and that `v1.0.2` remains active for 1.x users.
+1. In **Settings → Default version**, choose `stable`, so the site root opens
+   the latest stable release rather than the development branch.
+2. Confirm notifications remain enabled for `latest` and non-stable versions,
+   so pages built from `main` are marked as development documentation. This
+   notification setting could not be verified through the public API.
+3. After publishing 2.0.0, tag and activate `v2.0.0`, then confirm `stable`
+   points to it and `v1.0.2` remains active for 1.x users. Do not tag 2.0.0
+   before it is published.
