@@ -5,7 +5,7 @@ metrics using providers you configure. It never configures global providers,
 exporters, or network access.
 
 ```bash
-pip install "sufficiency-engine[observability]"
+pip install "sufficiency-engine[observability]>=2,<3"
 ```
 
 ## Configure

@@ -62,6 +62,19 @@ state uses schema 3; snapshots written by pre-release 2.0 development builds
   HTTPX2 transport in the optional live example.
 - Correct dependency references and quickstart output in the documentation.
 
+### Project tooling and documentation
+
+- Pin the CI PostgreSQL recovery fixture to AGXAI commit `da41789`, the source
+  of the published AGXAI 2.0.1 release, and reject fixtures that do not provide
+  an AGXAI `ProvenanceStore`.
+- Derive every expected wheel metadata value in `scripts/check_distribution.py`,
+  including authors, from `pyproject.toml`.
+- Add `scripts/audit_dependencies.py`, a reproducible OSV audit of every locked
+  package. It reports incomplete or unavailable scans explicitly and never as
+  a clean result.
+- Pin installation commands to `>=2,<3` and document which documentation
+  versions apply to 1.x and 2.x.
+
 ## 1.0.2
 
 - Add `execute(preview_only=True)` for audited, non-interactive readiness

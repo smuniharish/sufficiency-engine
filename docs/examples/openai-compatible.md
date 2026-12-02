@@ -7,7 +7,7 @@ engine itself never imports a provider.
 Install the client next to the package:
 
 ```bash
-pip install sufficiency-engine openai
+pip install "sufficiency-engine>=2,<3" openai
 ```
 
 ## The adapter

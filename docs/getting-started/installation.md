@@ -10,14 +10,29 @@ selected for you.
 The distribution is `sufficiency-engine` and the import is `sufficiency_engine`:
 
 ```bash
-pip install sufficiency-engine
+pip install "sufficiency-engine>=2,<3"
 ```
 
 With [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv add sufficiency-engine
+uv add "sufficiency-engine>=2,<3"
 ```
+
+## Versions
+
+This documentation describes Sufficiency Engine 2.x. Version 2.0 changes the
+public API and the stored session format, and it rejects 1.x sessions and
+checkpoints rather than migrating them; see
+[Migrating from 1.x](../project/compatibility.md#migrating-from-1x). The
+`>=2,<3` constraint keeps the installer from selecting a 1.x release whose API
+does not match these pages.
+
+If you use 1.x, read the documentation for the release you run. The 1.0.2
+documentation is the `docs` directory of its
+[release commit](https://github.com/smuniharish/sufficiency-engine/tree/790bb1ad63256c53312a32a9e1cd627dee323694/docs),
+and the [version list](../project/compatibility.md#documentation-versions)
+explains which hosted version to read.
 
 ## From source
 
@@ -38,8 +53,8 @@ uv run python examples/quickstart.py
 | `observability` | `agxai[otel]`, `opentelemetry-api` | Engine spans and metrics through your OpenTelemetry providers; see [OpenTelemetry](../integrations/opentelemetry.md) |
 
 ```bash
-pip install "sufficiency-engine[langgraph]"
-pip install "sufficiency-engine[langgraph,observability]"
+pip install "sufficiency-engine[langgraph]>=2,<3"
+pip install "sufficiency-engine[langgraph,observability]>=2,<3"
 ```
 
 To call a hosted model, install its client yourself, for example

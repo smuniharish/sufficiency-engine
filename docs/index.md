@@ -77,8 +77,11 @@ blocks, and the outcome is recorded as evidence and decisions.
 ## Thirty-second tour
 
 ```bash
-pip install sufficiency-engine
+pip install "sufficiency-engine>=2,<3"
 ```
+
+This site documents Sufficiency Engine 2.x, which is incompatible with 1.x; see
+[Installation](getting-started/installation.md#versions).
 
 A deployment task names no platform. The engine asks one question, reassesses
 with the answer, and returns an audited result. The model callback is
