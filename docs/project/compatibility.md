@@ -10,6 +10,7 @@ from 1.0.0. This page states what may change between releases and how stored ses
 | Python | 3.12+; CI targets 3.12, 3.13, 3.14, and 3.15 on Linux and Windows |
 | AGXAI | `>=2.0.1,<3` |
 | Pydantic | `>=2.14.4,<3` |
+| RapidFuzz | `>=3.14.6,<4` |
 | LangGraph (optional) | `>=1.2.24,<2` |
 | OpenTelemetry API (optional) | `>=1.45.2,<2` |
 
@@ -92,13 +93,16 @@ in the repository:
 
 | Hosted version | Source | Describes |
 | --- | --- | --- |
+| `stable` | the highest version tag | The newest published release; the site root opens it |
 | `latest` | the `main` branch | The current development line, which may be ahead of PyPI |
-| `stable` | the highest version tag, once one is activated | The newest published release |
 | `vX.Y.Z` | the release tag | That release only |
 
-The 1.x releases were published without tags, so no 1.x version is hosted yet,
-and links on the 1.x PyPI pages open `latest`. The 1.0.2 sdist on PyPI matches
-commit `790bb1ad63256c53312a32a9e1cd627dee323694`; its documentation is
-[in the repository](https://github.com/smuniharish/sufficiency-engine/tree/790bb1ad63256c53312a32a9e1cd627dee323694/docs).
-The maintainer steps that publish `v1.0.2` and `stable` are in
+[`stable`](https://sufficiency-engine.readthedocs.io/en/stable/) and
+[`v2.0.0`](https://sufficiency-engine.readthedocs.io/en/v2.0.0/) describe 2.0.0.
+The 1.x releases were published without tags; tag `v1.0.2` was added later at
+commit `790bb1ad63256c53312a32a9e1cd627dee323694`, which matches the 1.0.2 sdist
+on PyPI, so 1.x users should read
+[`v1.0.2`](https://sufficiency-engine.readthedocs.io/en/v1.0.2/). Links on the
+1.x PyPI pages open the site root, which shows the newest release rather than
+1.x. The maintainer steps for these versions are in
 [Releasing](releasing.md#read-the-docs-versions).

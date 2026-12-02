@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/smuniharish/sufficiency-engine/actions/workflows/ci.yml"><img src="https://github.com/smuniharish/sufficiency-engine/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://sufficiency-engine.readthedocs.io/"><img src="https://readthedocs.org/projects/sufficiency-engine/badge/?version=latest" alt="Documentation"></a>
+  <a href="https://sufficiency-engine.readthedocs.io/"><img src="https://readthedocs.org/projects/sufficiency-engine/badge/?version=stable" alt="Documentation"></a>
   <a href="https://pypi.org/project/sufficiency-engine/"><img src="https://img.shields.io/pypi/v/sufficiency-engine.svg" alt="PyPI"></a>
   <a href="https://clickpy.clickhouse.com/dashboard/sufficiency-engine"><img src="https://img.shields.io/pepy/dt/sufficiency-engine.svg" alt="Downloads"></a>
   <a href="https://pypi.org/project/sufficiency-engine/"><img src="https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue.svg" alt="Python 3.12 | 3.13 | 3.14 | 3.15"></a>
@@ -83,11 +83,11 @@ Or with [uv](https://docs.astral.sh/uv/): `uv add "sufficiency-engine>=2,<3"`. T
 depends only on AGXAI, Pydantic, and RapidFuzz; it does not install a model
 provider.
 
-This README and the hosted `latest` documentation describe 2.x, which changes
+This README and the hosted `stable` documentation describe 2.x, which changes
 the 1.x API and stored session format; see
-[Compatibility](https://sufficiency-engine.readthedocs.io/en/latest/project/compatibility/).
-The 1.0.2 documentation is in the
-[release commit](https://github.com/smuniharish/sufficiency-engine/tree/790bb1ad63256c53312a32a9e1cd627dee323694/docs).
+[Compatibility](https://sufficiency-engine.readthedocs.io/en/stable/project/compatibility/).
+The 1.0.2 documentation is hosted as
+[`v1.0.2`](https://sufficiency-engine.readthedocs.io/en/v1.0.2/).
 
 Optional extras:
 
@@ -97,7 +97,7 @@ Optional extras:
 | `observability` | `OpenTelemetryObserver` and AGXAI's OpenTelemetry support |
 
 To call a hosted model, install its client yourself, for example `pip install openai`; see
-[OpenAI-compatible models](https://sufficiency-engine.readthedocs.io/en/latest/examples/openai-compatible/).
+[OpenAI-compatible models](https://sufficiency-engine.readthedocs.io/en/stable/examples/openai-compatible/).
 
 ## Quickstart
 
@@ -179,7 +179,7 @@ Audited decisions: 6
 ```
 
 Run it with `uv run python examples/quickstart.py`. The
-[quickstart guide](https://sufficiency-engine.readthedocs.io/en/latest/getting-started/quickstart/) explains each step.
+[quickstart guide](https://sufficiency-engine.readthedocs.io/en/stable/getting-started/quickstart/) explains each step.
 
 ### LangGraph
 
@@ -192,14 +192,14 @@ from sufficiency_engine.integrations.langgraph import build_assessment_graph
 builder.add_node("readiness", build_assessment_graph(engine))
 ```
 
-See the [LangGraph integration](https://sufficiency-engine.readthedocs.io/en/latest/integrations/langgraph/).
+See the [LangGraph integration](https://sufficiency-engine.readthedocs.io/en/stable/integrations/langgraph/).
 
 ### Your own storage
 
 Sessions and AGXAI records are kept in memory by default. For recovery across
 processes, implement `PersistenceABC` and `SemanticArchiveABC` for your
 database, and check them with the extension skill's contract checker. See
-[Use durable storage](https://sufficiency-engine.readthedocs.io/en/latest/guide/how-to/durable-storage/).
+[Use durable storage](https://sufficiency-engine.readthedocs.io/en/stable/guide/how-to/durable-storage/).
 
 ## Benchmarks
 
@@ -212,7 +212,7 @@ AGXAI; model and network time are excluded. These figures do not certify 2.0:
 | Readiness policy, 256 requirements and 2,012 dependency edges | 10.58 | 15.77 |
 | Lexical deduplication of 64 questions | 37.88 | 50.05 |
 
-Measured on one machine; see [Benchmarks](https://sufficiency-engine.readthedocs.io/en/latest/benchmarks/) for the method,
+Measured on one machine; see [Benchmarks](https://sufficiency-engine.readthedocs.io/en/stable/benchmarks/) for the method,
 duplicate-detection quality, and how to reproduce.
 
 ## Downloads
@@ -239,24 +239,24 @@ and country charts are on the
 
 Complete programs in [`examples/`](https://github.com/smuniharish/sufficiency-engine/tree/main/examples):
 
-- [Quickstart](https://sufficiency-engine.readthedocs.io/en/latest/examples/quickstart/)
-- [Standalone](https://sufficiency-engine.readthedocs.io/en/latest/examples/standalone/)
-- [Supervisor and workers](https://sufficiency-engine.readthedocs.io/en/latest/examples/supervisor-worker/)
-- [Observability](https://sufficiency-engine.readthedocs.io/en/latest/examples/observability/)
-- [BGE-M3 duplicates](https://sufficiency-engine.readthedocs.io/en/latest/examples/bge-m3/)
-- [PostgreSQL recovery](https://sufficiency-engine.readthedocs.io/en/latest/examples/postgres-recovery/)
-- [OpenAI-compatible models](https://sufficiency-engine.readthedocs.io/en/latest/examples/openai-compatible/)
+- [Quickstart](https://sufficiency-engine.readthedocs.io/en/stable/examples/quickstart/)
+- [Standalone](https://sufficiency-engine.readthedocs.io/en/stable/examples/standalone/)
+- [Supervisor and workers](https://sufficiency-engine.readthedocs.io/en/stable/examples/supervisor-worker/)
+- [Observability](https://sufficiency-engine.readthedocs.io/en/stable/examples/observability/)
+- [BGE-M3 duplicates](https://sufficiency-engine.readthedocs.io/en/stable/examples/bge-m3/)
+- [PostgreSQL recovery](https://sufficiency-engine.readthedocs.io/en/stable/examples/postgres-recovery/)
+- [OpenAI-compatible models](https://sufficiency-engine.readthedocs.io/en/stable/examples/openai-compatible/)
 
 ## Documentation
 
-- [Getting started](https://sufficiency-engine.readthedocs.io/en/latest/getting-started/)
-- [User guide](https://sufficiency-engine.readthedocs.io/en/latest/guide/)
-- [Integrations](https://sufficiency-engine.readthedocs.io/en/latest/integrations/)
-- [Architecture](https://sufficiency-engine.readthedocs.io/en/latest/architecture/)
-- [Security](https://sufficiency-engine.readthedocs.io/en/latest/security/)
-- [API reference](https://sufficiency-engine.readthedocs.io/en/latest/api/)
+- [Getting started](https://sufficiency-engine.readthedocs.io/en/stable/getting-started/)
+- [User guide](https://sufficiency-engine.readthedocs.io/en/stable/guide/)
+- [Integrations](https://sufficiency-engine.readthedocs.io/en/stable/integrations/)
+- [Architecture](https://sufficiency-engine.readthedocs.io/en/stable/architecture/)
+- [Security](https://sufficiency-engine.readthedocs.io/en/stable/security/)
+- [API reference](https://sufficiency-engine.readthedocs.io/en/stable/api/)
 
-Two [Agent Skills](https://sufficiency-engine.readthedocs.io/en/latest/agent-skills/) teach coding agents such as
+Two [Agent Skills](https://sufficiency-engine.readthedocs.io/en/stable/agent-skills/) teach coding agents such as
 Claude Code, Codex, Cursor, and GitHub Copilot to use Sufficiency Engine
 correctly. `sufficiency-engine` adds readiness checks to your application,
 and `sufficiency-engine-extend` implements durable storage and embedding
@@ -267,7 +267,7 @@ npx skills add smuniharish/sufficiency-engine
 ```
 
 Sufficiency Engine is stable and follows semantic versioning: only a major
-release changes the public API incompatibly, and stored sessions are versioned. See [Compatibility](https://sufficiency-engine.readthedocs.io/en/latest/project/compatibility/)
+release changes the public API incompatibly, and stored sessions are versioned. See [Compatibility](https://sufficiency-engine.readthedocs.io/en/stable/project/compatibility/)
 and the [changelog](https://github.com/smuniharish/sufficiency-engine/blob/main/CHANGELOG.md).
 
 > [!WARNING]

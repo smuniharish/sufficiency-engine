@@ -9,7 +9,7 @@ them needs a model provider or an external service.
 
     ---
 
-    Install the core from source, and add the LangGraph or OpenTelemetry extra
+    Install the core from PyPI, and add the LangGraph or OpenTelemetry extra
     when you need it.
 
 -   :material-rocket-launch:{ .lg .middle } __[Quickstart](quickstart.md)__
