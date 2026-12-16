@@ -11,6 +11,8 @@ from agxai import (
     ExecutionStatus,
     ExplanationContext,
     InMemoryProvenanceStore,
+    LineageQuery,
+    RecordLookup,
     StoreFilter,
 )
 from hypothesis import given
@@ -339,12 +341,14 @@ async def test_real_agxai_artifacts_lineage_explanation_and_idempotent_replay():
     assert isinstance(await audit.archive.get(pending.evidence[0].id, context=context), Evidence)
     decision = await audit.archive.get(pending.decision.id, context=context)
     assert isinstance(decision, XAIDecision)
-    parents = await audit.store.parents(str(pending.decision.id), context=context)
+    parents = await audit.store.parents(
+        RecordLookup(entity_id=str(pending.decision.id), context=context)
+    )
     assert {link.source_id for link in parents} == {
         *decision.evidence_ids,
         *(item.id for item in pending.requirement_decisions),
     }
-    lineage = await audit.store.lineage(str(decision.id), context=context)
+    lineage = await audit.store.lineage(LineageQuery(entity_id=str(decision.id), context=context))
     assert len(lineage) == len(pending.links)
     explanation = await audit.runtime.explain(
         ExplanationContext(
@@ -356,10 +360,12 @@ async def test_real_agxai_artifacts_lineage_explanation_and_idempotent_replay():
     assert explanation.context.run_id == context.run_id
     other_tenant = context.model_copy(update={"tenant_id": "other"})
     assert not await audit.archive.list_run(context=other_tenant)
-    assert not await audit.store.parents(str(decision.id), context=other_tenant)
+    assert not await audit.store.parents(
+        RecordLookup(entity_id=str(decision.id), context=other_tenant)
+    )
     await audit.delete_run(context)
     assert not await audit.archive.list_run(context=context)
-    assert not await audit.store.parents(str(decision.id), context=context)
+    assert not await audit.store.parents(RecordLookup(entity_id=str(decision.id), context=context))
 
 
 async def test_repeated_answer_slots_keep_distinct_stable_evidence_and_validation():

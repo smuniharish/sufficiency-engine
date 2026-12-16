@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Dependencies
+
+- Require AGXAI 2.0.2. Its public operations take one request object:
+  `AGXAIAudit` now builds its runtime from `XAIConfig` alone and adds the
+  semantic archive with `runtime.plugins.add`. Store lookups take
+  `RecordLookup` and `LineageQuery`, and `OpenTelemetryObservability` takes an
+  `OpenTelemetryObservabilityConfig`.
+- `SemanticArchiveABC.delete_run` returns the number of deleted artifacts, as
+  AGXAI 2.0.2's `XAIPlugin.delete_run` requires. Custom archives must return a
+  count (`0` when there is nothing to delete).
+- Raise every runtime, optional, documentation, and development dependency to
+  its latest PyPI release, and pin the PostgreSQL recovery fixture to AGXAI
+  commit `67ad078`, the source of the published AGXAI 2.0.2 release.
+
 ### Documentation
 
 - Point the README and documentation links at the hosted `stable` version, and

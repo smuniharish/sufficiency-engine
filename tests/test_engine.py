@@ -14,6 +14,7 @@ from agxai import (
     ExecutionStatus,
     InterruptEvent,
     ProvenanceLink,
+    RecordLookup,
     StoreFilter,
 )
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
@@ -694,16 +695,18 @@ async def test_agxai_traces_requirement_evidence_interaction_and_reassessment_wi
         and artifact.source.source_id == source_id
         for artifact in artifacts
     )
-    parents = await audit.store.parents(str(final.id), context=context)
+    parents = await audit.store.parents(RecordLookup(entity_id=str(final.id), context=context))
     assert {(link.source_id, link.relation) for link in parents} >= {
         (evidence_id, "supported_by"),
         (received.id, "reassessed_from"),
         (requirement.id, "assessed_requirement"),
     }
-    received_parents = await audit.store.parents(str(received.id), context=context)
+    received_parents = await audit.store.parents(
+        RecordLookup(entity_id=str(received.id), context=context)
+    )
     assert any(link.source_id == initial.id for link in received_parents)
     aggregate_parents = await audit.store.parents(
-        str(result.provenance.decision_ids[-1]), context=context
+        RecordLookup(entity_id=str(result.provenance.decision_ids[-1]), context=context)
     )
     assert any(
         link.source_id == final.id and link.relation == "aggregated" for link in aggregate_parents
@@ -725,7 +728,9 @@ async def test_agxai_traces_requirement_evidence_interaction_and_reassessment_wi
     assert any(event.interaction.metadata.get("validation_status") == "valid" for event in events)
     assert any(
         link.target_id == final.id
-        for link in await audit.store.children(str(requirement.id), context=context)
+        for link in await audit.store.children(
+            RecordLookup(entity_id=str(requirement.id), context=context)
+        )
     )
     serialized = json.dumps(
         [item.model_dump(mode="json") for item in (*artifacts, *events)], ensure_ascii=False
@@ -2262,7 +2267,7 @@ class FailingDeletionArchive(InMemorySemanticArchive):
         if self.fail_once:
             self.fail_once = False
             raise RuntimeError("deletion failed after a partial external side effect")
-        await super().delete_run(context)
+        return await super().delete_run(context)
 
 
 async def test_partial_deletion_is_tombstoned_until_retry():

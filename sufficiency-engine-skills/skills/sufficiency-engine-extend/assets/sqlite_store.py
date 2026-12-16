@@ -325,15 +325,15 @@ class SQLiteSemanticArchive(SemanticArchiveABC):
 
         return tuple(_artifact(*row) for row in await self._database.transaction(operation))
 
-    async def delete_run(self, context: ExecutionContext) -> None:
-        def operation(connection: sqlite3.Connection) -> None:
-            connection.execute(
+    async def delete_run(self, context: ExecutionContext) -> int:
+        def operation(connection: sqlite3.Connection) -> int:
+            return connection.execute(
                 "DELETE FROM sufficiency_artifacts "
                 "WHERE application_id = ? AND tenant_id = ? AND run_id = ?",
                 _run_key(context),
-            )
+            ).rowcount
 
-        await self._database.transaction(operation)
+        return await self._database.transaction(operation)
 
 
 def _test_database() -> Path:

@@ -12,7 +12,8 @@ silently coerce an unknown version or use pickle. `load` absence is distinct
 from a storage failure. Make connection/statement deadlines finite.
 
 `SemanticArchiveABC` extends AGXAI's `XAIPlugin`, including `record`, `get`,
-`list_run`, and `delete_run`. Persist AGXAI semantic model payloads and their
+`list_run`, and `delete_run`, which returns the number of artifacts deleted
+(`0` when none). Persist AGXAI semantic model payloads and their
 type. Upsert by application, tenant, run, artifact type, and stable artifact ID.
 Reads and deletion must use the same scope and be isolated from returned-object
 mutation. Retry the same stable IDs after ambiguous writes.

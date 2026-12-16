@@ -30,8 +30,8 @@ IMAGE = (
     "docker.io/library/postgres@sha256:"
     "b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24"
 )
-# Commit whose tree matches the published agxai 2.0.1 sdist; must equal the CI pin.
-AGXAI_REF = "da417896763e47adc78a41ed0bb1f51ebee0db47"
+# Commit whose tree matches the published agxai 2.0.2 sdist; must equal the CI pin.
+AGXAI_REF = "67ad07838dd320375c7101b6e5511876d8c63235"
 AGXAI_EXAMPLE_URL = (
     f"https://raw.githubusercontent.com/smuniharish/agxai/{AGXAI_REF}/examples/postgres_store.py"
 )

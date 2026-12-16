@@ -68,8 +68,8 @@ class SemanticArchiveABC(XAIPlugin):
         """Read the semantic artifacts in one run."""
 
     @abstractmethod
-    async def delete_run(self, context: ExecutionContext) -> None:
-        """Idempotently delete the semantic artifacts in one run."""
+    async def delete_run(self, context: ExecutionContext) -> int:
+        """Idempotently delete one run's semantic artifacts and return how many were deleted."""
 
 
 class InMemorySemanticArchive(SemanticArchiveABC):
@@ -109,12 +109,13 @@ class InMemorySemanticArchive(SemanticArchiveABC):
                 if key[:3] == prefix
             )
 
-    async def delete_run(self, context: ExecutionContext) -> None:
+    async def delete_run(self, context: ExecutionContext) -> int:
         prefix = self._prefix(context)
         with self._lock:
             keys = [key for key in self._items if key[:3] == prefix]
             for key in keys:
                 del self._items[key]
+            return len(keys)
 
 
 class AuditIntent(BaseModel):
@@ -226,10 +227,10 @@ class AGXAIAudit:
             raise TypeError("AGXAI requires a provenance store and semantic archive")
         self.operation_timeout = operation_timeout
         self.runtime = XAIRuntime(
-            XAIConfig(failure_mode=FailureMode.STRICT, operation_timeout_seconds=operation_timeout),
-            plugins=(self.archive,),
+            XAIConfig(failure_mode=FailureMode.STRICT, operation_timeout_seconds=operation_timeout)
         )
-        self.runtime.register(ProvenanceStore, self.store)
+        self.runtime.plugins.add(self.archive)
+        self.runtime.register(self.store)
 
     def prepare(
         self,

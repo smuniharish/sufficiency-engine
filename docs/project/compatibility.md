@@ -8,11 +8,11 @@ from 1.0.0. This page states what may change between releases and how stored ses
 | Component | Supported |
 | --- | --- |
 | Python | 3.12+; CI targets 3.12, 3.13, 3.14, and 3.15 on Linux and Windows |
-| AGXAI | `>=2.0.1,<3` |
+| AGXAI | `>=2.0.2,<3` |
 | Pydantic | `>=2.14.4,<3` |
-| RapidFuzz | `>=3.14.6,<4` |
-| LangGraph (optional) | `>=1.2.24,<2` |
-| OpenTelemetry API (optional) | `>=1.45.2,<2` |
+| RapidFuzz | `>=3.14.7,<4` |
+| LangGraph (optional) | `>=1.3.3,<2` |
+| OpenTelemetry API (optional) | `>=1.46.1,<2` |
 
 ## Public API
 
@@ -45,6 +45,9 @@ LangGraph callers send task-entry input and resume values, not internal
 `assessment`, `response`, or `readiness` state. Protect the host's checkpoint
 store and routing; see [LangGraph](../integrations/langgraph.md). AGXAI-backed
 extensions must target AGXAI 2.0's typed models and public store/plugin APIs.
+From AGXAI 2.0.2 those APIs take one request object, such as `RecordLookup`
+for store reads, and a semantic archive's `delete_run` returns the number of
+artifacts it deleted.
 
 ## Stored sessions
 

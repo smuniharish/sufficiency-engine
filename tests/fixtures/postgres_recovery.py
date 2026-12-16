@@ -18,6 +18,7 @@ from agxai import (
     Explanation,
     PolicyDecision,
     ProvenanceStore,
+    RecordLookup,
     StoreFilter,
 )
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
@@ -108,13 +109,14 @@ class PostgresArchive(SemanticArchiveABC):
 
     async def delete_run(self, context):
         async with self.pool.connection() as conn:
-            await conn.execute(
+            cursor = await conn.execute(
                 """
                 DELETE FROM sufficiency_test_artifacts
                 WHERE application_id = %s AND tenant_id = %s AND run_id = %s
                 """,
                 (context.application_id, context.tenant_id, context.run_id),
             )
+            return cursor.rowcount
 
 
 def load_agxai_store(path: Path) -> Any:
@@ -207,7 +209,9 @@ async def main(args):
                     thread_id="recovery",
                 )
                 parents = await store.parents(
-                    str(readiness.provenance.decision_ids[-1]), context=context
+                    RecordLookup(
+                        entity_id=str(readiness.provenance.decision_ids[-1]), context=context
+                    )
                 )
                 artifacts = await archive.list_run(context=context)
                 pending = engine.audit.prepare(
@@ -242,7 +246,9 @@ async def main(args):
                 if await archive.list_run(context=other_tenant):
                     raise RuntimeError("semantic archive leaked across tenants")
                 if await store.parents(
-                    str(readiness.provenance.decision_ids[-1]), context=other_tenant
+                    RecordLookup(
+                        entity_id=str(readiness.provenance.decision_ids[-1]), context=other_tenant
+                    )
                 ):
                     raise RuntimeError("provenance store leaked across tenants")
                 print(

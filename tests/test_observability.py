@@ -1,4 +1,8 @@
-from agxai import ObservabilityProvider, OpenTelemetryObservability
+from agxai import (
+    ObservabilityProvider,
+    OpenTelemetryObservability,
+    OpenTelemetryObservabilityConfig,
+)
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader, Sum
 from opentelemetry.sdk.trace import TracerProvider
@@ -19,7 +23,11 @@ async def test_real_otel_spans_metrics_agxai_events_and_sanitized_correlation():
     reader = InMemoryMetricReader()
     meter_provider = MeterProvider(metric_readers=[reader])
     observer = OpenTelemetryObserver(tracer_provider=tracer_provider, meter_provider=meter_provider)
-    audit = AGXAIAudit(observer=OpenTelemetryObservability(tracer_provider=tracer_provider))
+    audit = AGXAIAudit(
+        observer=OpenTelemetryObservability(
+            OpenTelemetryObservabilityConfig(tracer_provider=tracer_provider)
+        )
+    )
     attempts = 0
 
     async def model(_messages):

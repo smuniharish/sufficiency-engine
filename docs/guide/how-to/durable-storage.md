@@ -45,7 +45,8 @@ database, that usually means:
 
 Subclass `SemanticArchiveABC`. It is an AGXAI plugin: `record(artifact)`
 receives each evidence and decision artifact, and `get`, `list_run`, and
-`delete_run` read and delete them within an AGXAI `ExecutionContext`. Writes
+`delete_run` read and delete them within an AGXAI `ExecutionContext`;
+`delete_run` returns how many artifacts it deleted. Writes
 must be idempotent by artifact ID and scoped by application, tenant, and run.
 
 ## Check the adapters

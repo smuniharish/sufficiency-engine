@@ -7,7 +7,13 @@ import asyncio
 import sys
 from uuid import uuid4
 
-from agxai import Evidence, ExecutionContext, OpenTelemetryObservability
+from agxai import (
+    Evidence,
+    ExecutionContext,
+    OpenTelemetryObservability,
+    OpenTelemetryObservabilityConfig,
+    RecordLookup,
+)
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.exporter.prometheus import PrometheusMetricReader
 from opentelemetry.sdk.metrics import MeterProvider
@@ -41,7 +47,9 @@ async def assess(tracer_provider, meter_provider, role: str) -> None:
     observer = OpenTelemetryObserver(tracer_provider=tracer_provider, meter_provider=meter_provider)
     audit = AGXAIAudit(
         archive=FailOnceArchive(),
-        observer=OpenTelemetryObservability(tracer_provider=tracer_provider),
+        observer=OpenTelemetryObservability(
+            OpenTelemetryObservabilityConfig(tracer_provider=tracer_provider)
+        ),
     )
     attempts = 0
 
@@ -84,7 +92,7 @@ async def assess(tracer_provider, meter_provider, role: str) -> None:
         thread_id=recovered.session_id,
     )
     decision_id = recovered.provenance.decision_ids[-1]
-    parents = await audit.store.parents(str(decision_id), context=context)
+    parents = await audit.store.parents(RecordLookup(entity_id=str(decision_id), context=context))
     artifacts = await audit.archive.list_run(context=context)
     assert {link.source_id for link in parents} == {
         str(evidence_id) for evidence_id in recovered.provenance.evidence_ids

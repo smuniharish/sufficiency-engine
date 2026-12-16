@@ -73,12 +73,12 @@ jobs:
         with:
           persist-credentials: false
       # AGXAI's PostgreSQL example store is a test fixture, not a package dependency.
-      # Pin the immutable commit whose tree matches the published agxai 2.0.1 sdist,
+      # Pin the immutable commit whose tree matches the published agxai 2.0.2 sdist,
       # the version uv.lock resolves; scripts/run_postgres_recovery.py uses the same SHA.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: smuniharish/agxai
-          ref: da417896763e47adc78a41ed0bb1f51ebee0db47
+          ref: 67ad07838dd320375c7101b6e5511876d8c63235
           path: .ci/agxai
           persist-credentials: false
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
