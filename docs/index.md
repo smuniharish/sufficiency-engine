@@ -8,12 +8,12 @@ hide:
 
 # Sufficiency Engine
 
-<p class="se-tagline">Decide whether a task has enough information to proceed,
-before your agent starts work. Sufficiency Engine finds the requirements a task
-depends on, asks only the questions that matter, and records every readiness
-decision with AGXAI provenance.</p>
+<p class="se-tagline">Check whether a task has enough information before your
+agent starts work. Sufficiency Engine applies Python policy to requirements
+proposed by your model, asks for missing information through your application,
+and records readiness decisions in AGXAI.</p>
 
-[Get started](getting-started/index.md){ .md-button .md-button--primary }
+[Set up your first readiness check](getting-started/index.md){ .md-button .md-button--primary }
 [Browse examples](examples/index.md){ .md-button }
 [API reference](api/index.md){ .md-button }
 
@@ -21,12 +21,10 @@ decision with AGXAI provenance.</p>
 
 ## Why Sufficiency Engine
 
-Agents usually start a task with whatever the user typed. When the platform,
-the account, or the deadline is missing, the agent guesses, or asks a string of
-loosely related questions. Sufficiency Engine answers one question first:
-**does this task have enough information to proceed safely and correctly?**
-A model proposes the requirements, deterministic Python policy decides what
-blocks, and the outcome is recorded as evidence and decisions.
+A deployment request may leave out the target platform. If the model identifies
+it as required, the engine can ask which platform to use before your application
+starts work. A ready result means no known requirement is blocking; your
+application still decides whether to proceed.
 
 <div class="grid cards" markdown>
 
@@ -34,43 +32,44 @@ blocks, and the outcome is recorded as evidence and decisions.
 
     ---
 
-    The model suggests requirements, evidence quotes, and whether to ask.
-    Python validates every proposal and alone sets the blocking flag.
+    The model proposes requirements and can suggest a question. The engine
+    validates the proposals and sets the blocking flag using Python policy.
 
--   :material-text-search:{ .lg .middle } __Evidence, not guesses__
-
-    ---
-
-    An `available` requirement must quote the task or an accepted answer for
-    that requirement. Unsupported quotes are rejected, never trusted.
-
--   :material-comment-question-outline:{ .lg .middle } __Only the questions that matter__
+-   :material-text-search:{ .lg .middle } __Evidence checks__
 
     ---
 
-    Questions are combined, deduplicated, and never repeated after a decline.
-    Zero questions is a valid outcome.
+    When the model claims information is already available, the engine checks
+    its quote against the task or a relevant accepted answer.
+
+-   :material-comment-question-outline:{ .lg .middle } __Ask about known blockers__
+
+    ---
+
+    The engine combines related questions and deduplicates them. If no known
+    requirement blocks the task, it can return a result without asking anything.
 
 -   :material-file-certificate-outline:{ .lg .middle } __Audited with AGXAI__
 
     ---
 
-    Every terminal outcome records evidence, decisions, and links in AGXAI.
-    A failed audit is a failed assessment, never a silent success.
+    AGXAI links readiness decisions to evidence references. If the required
+    audit cannot be recorded, the engine returns a failure instead of readiness.
 
--   :material-backup-restore:{ .lg .middle } __Recoverable by design__
+-   :material-backup-restore:{ .lg .middle } __Resume a saved assessment__
 
     ---
 
-    Claims, revisions, and fencing protect sessions. An interrupted
-    interaction or audit resumes without rediscovery or replayed side effects.
+    Resume an interrupted interaction or retry a pending audit from saved state.
+    If question delivery was uncertain, supply the response when you resume.
 
 -   :material-puzzle-outline:{ .lg .middle } __Provider- and framework-neutral__
 
     ---
 
-    Bring any model through one callback. LangGraph and OpenTelemetry are
-    optional extras; storage and embeddings plug in through ABCs.
+    Connect your model through a callback that returns structured requirements.
+    LangGraph and OpenTelemetry are optional. Abstract base classes define
+    the storage and embedding extension points.
 
 </div>
 

@@ -15,12 +15,13 @@
   <a href="https://github.com/smuniharish/sufficiency-engine/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License: Apache 2.0"></a>
 </p>
 
-**Decide whether a task has enough information to proceed, before your agent starts work.**
+**Check whether a task has enough information before your agent starts work.**
 
-Sufficiency Engine finds the requirements a task depends on, asks only the
-questions that matter, and records every readiness decision with
-[AGXAI](https://agxai.readthedocs.io/) provenance. It works with any model
-through one callback, and with LangGraph or any other framework.
+Sufficiency Engine is a Python library for checking task readiness. Your model
+proposes requirements. The engine validates those proposals, applies a
+deterministic policy to decide what blocks, and records decisions through
+[AGXAI](https://agxai.readthedocs.io/). When information is missing, it can ask
+for clarification through your application.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/smuniharish/sufficiency-engine/main/docs/assets/diagrams/architecture-overview.png" alt="Sufficiency Engine architecture" width="720">
@@ -28,46 +29,35 @@ through one callback, and with LangGraph or any other framework.
 
 ## Why Sufficiency Engine
 
-A user asks an agent to deploy a service but names no platform. Today the usual
-outcomes fall short:
-
-- **The agent guesses.** It picks a platform, and the mistake surfaces only
-  after the work is done.
-- **The agent asks too much.** A string of loosely related questions, some
-  already answered in the task, wears the user down.
-- **The model decides alone.** Whether a task is ready rests on a model's
-  judgment, with no rule an engineer can test.
-- **Nobody can say why.** When a task proceeds on missing information, there
-  is no record of what was known and what was decided.
-
-How Sufficiency Engine addresses each one:
+A user asks an agent to deploy a service but leaves out the platform. If the
+model identifies the platform as required, your application can ask for it
+before starting the deployment. If the answer is already in the task, the
+model can cite it instead of asking.
 
 | Problem | What Sufficiency Engine does |
 | --- | --- |
-| Agents guess | Blocks the task until every required piece of information is supplied, answered, or covered by an approved assumption |
-| Too many questions | Asks only for blocking information, combines and deduplicates questions, and never repeats a declined one |
-| The model decides alone | The model proposes requirements; deterministic Python policy decides what blocks |
-| No record of why | Records the evidence and every readiness decision through AGXAI; a failed audit is a failed assessment |
+| Missing required information | Reports known blockers until the information is supplied or covered by an approved assumption |
+| Overlapping questions | Combines related questions, deduplicates them, and keeps declined requirements from prompting again |
+| Readiness is hard to test | Applies Python rules to model proposals so you can test what blocks |
+| No record of why | Links decisions to evidence references in AGXAI; an audit failure prevents a ready result |
 
-Sufficiency Engine decides readiness only. Your application keeps the model,
-the conversation, the workflow, and the task itself.
+Your application decides what to do with the result. It still owns the model,
+the conversation, and task execution.
 
 ## Highlights
 
-- **Evidence, not guesses.** A requirement counts as available only when the
-  model quotes the task or an accepted answer for it. Unsupported quotes are
-  rejected.
-- **Only the questions that matter.** Zero questions is a valid outcome.
-  Answers are validated against typed constraints, and an invalid answer gets
-  a targeted follow-up.
-- **Audited with AGXAI.** Every terminal outcome records evidence, decisions,
-  and their links, without the raw task or answer text.
-- **Recoverable by design.** Session claims, revisions, and fencing protect
-  concurrent use. An interrupted interaction or audit resumes without
-  rediscovery or replayed side effects.
-- **Provider- and framework-neutral.** Any model, sync or async, through one
-  callback. LangGraph and OpenTelemetry are optional extras; storage and
-  embeddings plug in through abstract base classes.
+- **Evidence checks.** When the model claims a requirement is already met,
+  the engine checks its quote against the task or a relevant accepted answer.
+- **Typed clarification.** If the assessment needs a question, the engine
+  validates the answer and can ask a follow-up when it does not fit.
+- **Decision records.** AGXAI records link decisions to evidence references
+  without storing the raw task or answer text in those records.
+- **Session recovery.** Resume from saved state after an interrupted
+  interaction or audit. If the engine cannot tell whether a question reached
+  the user, resume with an explicit response.
+- **Bring your own model.** Supply a sync or async callback that returns
+  structured requirements. LangGraph and OpenTelemetry are optional extras;
+  storage and embeddings use abstract base classes.
 - **Bounded and typed.** Input sizes, requirement counts, dependency edges,
   questions, and iterations are limited by default. The package ships type
   hints and is tested on Python 3.12 to 3.15.

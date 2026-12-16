@@ -42,10 +42,10 @@ Each step is detailed in [Assessment lifecycle](assessment-lifecycle.md).
 - **The model proposes, the policy decides.** A model can claim information is
   present only by quoting it. Blocking, dependencies, and assumptions are
   decided by deterministic code.
-- **Fail closed.** A model error, an invalid answer, an exhausted budget, or a
-  failed audit never produces a ready result.
-- **Audit before acting.** A result is returned only after its AGXAI record is
-  delivered.
+- **Fail closed.** A terminal model error or a reached clarification limit
+  prevents readiness. An invalid answer does not resolve a blocker.
+- **Audit before readiness.** The engine returns a ready result only after
+  delivering its required AGXAI record.
 - **Recover explicitly.** Interrupted assessments can be resumed without
   silently repeating an interaction or notification that might already have
   reached the application.
