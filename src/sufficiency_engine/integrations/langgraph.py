@@ -13,7 +13,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, Interrupt, interrupt
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
-from .._json import FrozenJson, FrozenModel, FrozenObject
+from .._json import FrozenConfig, FrozenJson, FrozenModel, FrozenObject
 from .._state import AssessmentState
 from ..engine import SufficiencyEngine
 from ..exceptions import (
@@ -275,10 +275,10 @@ class _AssessmentGraph:
         return self._graph.get_graph(**kwargs)
 
 
-class AssessmentGraphConfig(BaseModel):
+class AssessmentGraphConfig(FrozenConfig):
     """Runtime dependencies for a standalone or embedded assessment graph."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
+    model_config = ConfigDict(arbitrary_types_allowed=True)
 
     engine: SufficiencyEngine
     checkpointer: BaseCheckpointSaver | None = None
@@ -295,6 +295,7 @@ def build_assessment_graph(config: AssessmentGraphConfig) -> _AssessmentGraph:
     """
     if not isinstance(config, AssessmentGraphConfig):
         raise ConfigurationError("config must be an AssessmentGraphConfig")
+    config = AssessmentGraphConfig.model_validate(config)
     engine, checkpointer = config.engine, config.checkpointer
 
     async def prepare(state: AssessmentGraphState) -> dict[str, JsonValue]:

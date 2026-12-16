@@ -12,6 +12,11 @@ from sufficiency_engine.integrations.opentelemetry import (
 )
 ```
 
+Both integration config models are frozen and validate updates made with
+`model_copy(update=...)`. Builders and observers revalidate injected
+configuration instances before accessing framework dependencies. Checkpointers
+and OpenTelemetry providers remain application-owned runtime references.
+
 ## LangGraph
 
 ::: sufficiency_engine.integrations.langgraph.build_assessment_graph

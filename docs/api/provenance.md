@@ -39,3 +39,7 @@ engine = SufficiencyEngine(
 ::: sufficiency_engine.provenance.InMemorySemanticArchive
 
 ::: sufficiency_engine.embedding.EmbeddingModelABC
+
+`AuditConfig` is frozen and validates `model_copy(update=...)` changes. The
+`AGXAIAudit` constructor revalidates injected config instances before
+registering the configured stores and observers.

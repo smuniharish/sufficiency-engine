@@ -17,7 +17,6 @@ from typing import TypeVar
 from uuid import UUID, uuid4, uuid5
 
 from pydantic import (
-    BaseModel,
     ConfigDict,
     Field,
     JsonValue,
@@ -34,7 +33,7 @@ from ._clarification import (
     validate_response_size,
 )
 from ._discovery import DiscoveryResponse, RequirementProposal, discover
-from ._json import thaw_json, thaw_object
+from ._json import FrozenConfig, thaw_json, thaw_object
 from ._state import AssessmentState
 from .config import EngineConfig
 from .embedding import EmbeddingModelABC
@@ -132,7 +131,7 @@ def _integrity_key_id(key: bytes) -> str:
     return hmac.new(key, _KEY_ID_DOMAIN, hashlib.sha256).hexdigest()[:32]
 
 
-class EngineDependencies(BaseModel):
+class EngineDependencies(FrozenConfig):
     """Application-owned dependencies, trusted scope, and engine policy.
 
     The model callback receives provider-neutral messages. The optional
@@ -147,9 +146,7 @@ class EngineDependencies(BaseModel):
     always use the current key.
     """
 
-    model_config = ConfigDict(
-        extra="forbid", frozen=True, arbitrary_types_allowed=True, hide_input_in_errors=True
-    )
+    model_config = ConfigDict(arbitrary_types_allowed=True, hide_input_in_errors=True)
 
     model_call: Callable[[list[dict[str, str]]], object]
     interrupt_call: Callable[[ClarificationPayload], object] | None = None
@@ -192,6 +189,7 @@ class SufficiencyEngine:
     def __init__(self, dependencies: EngineDependencies) -> None:
         if not isinstance(dependencies, EngineDependencies):
             raise ConfigurationError("dependencies must be EngineDependencies")
+        dependencies = EngineDependencies.model_validate(dependencies)
         integrity_key = dependencies.integrity_key
         keys = (
             () if integrity_key is None else (integrity_key, *dependencies.previous_integrity_keys)

@@ -108,3 +108,9 @@ class FrozenModel(BaseModel):
         copied = type(self).model_validate({**fields, **update})
         copied.__pydantic_fields_set__.intersection_update(self.model_fields_set | update.keys())
         return copied
+
+
+class FrozenConfig(FrozenModel):
+    """Validated immutable configuration that is rechecked when injected."""
+
+    model_config = ConfigDict(revalidate_instances="always")

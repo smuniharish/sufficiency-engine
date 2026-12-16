@@ -15,6 +15,9 @@
 
 ### Fixes
 
+- Engine, audit, graph, observer, and policy configuration models now share
+  validated frozen copy semantics. Runtime constructors also revalidate
+  injected config instances, including instances built with `model_construct()`.
 - Preview cleanup rejects ordinary assessment run IDs and verifies the full
   preview context of surviving records before deleting.
 - Match evidence quotes despite whitespace differences, and leave requirements

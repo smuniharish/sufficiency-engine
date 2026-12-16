@@ -38,6 +38,25 @@ engine = SufficiencyEngine(
 The callbacks, `persistence`, `store`, and `archive` are application-owned
 objects.
 
+All engine, audit, graph, observer, and policy configuration models are frozen
+and revalidate updates made with `model_copy(update=...)`. Invalid updates
+raise Pydantic `ValidationError`; the original instance is unchanged. For
+example:
+
+```python
+config = EngineConfig(max_iterations=5)
+updated = config.model_copy(update={"max_iterations": 3})
+```
+
+Nested policy settings are also validated and immutable:
+`EngineConfig.model_copy(update={"limits": {"max_input_bytes": 1}})` validates
+the replacement `Limits` model. A plain `model_copy()` remains supported.
+Callbacks, stores, checkpointers, and telemetry providers are references to
+application-owned runtime objects; freezing a configuration does not take
+ownership of or recursively freeze those objects. Constructors revalidate
+configuration instances at injection boundaries, including instances built
+with Pydantic's explicitly unvalidated `model_construct()`.
+
 ## Policy and budgets
 
 | Argument | Default | Meaning |

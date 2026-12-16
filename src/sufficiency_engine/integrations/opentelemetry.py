@@ -6,16 +6,17 @@ import time
 
 from opentelemetry.metrics import MeterProvider
 from opentelemetry.trace import Status, StatusCode, TracerProvider
-from pydantic import BaseModel, ConfigDict
+from pydantic import ConfigDict
 
+from .._json import FrozenConfig
 from ..exceptions import ConfigurationError
 from ..telemetry import Observation
 
 
-class OpenTelemetryObserverConfig(BaseModel):
+class OpenTelemetryObserverConfig(FrozenConfig):
     """Explicit application-owned OpenTelemetry providers."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
+    model_config = ConfigDict(arbitrary_types_allowed=True)
 
     tracer_provider: TracerProvider
     meter_provider: MeterProvider
@@ -32,6 +33,7 @@ class OpenTelemetryObserver:
     def __init__(self, config: OpenTelemetryObserverConfig) -> None:
         if not isinstance(config, OpenTelemetryObserverConfig):
             raise ConfigurationError("config must be an OpenTelemetryObserverConfig")
+        config = OpenTelemetryObserverConfig.model_validate(config)
         self.tracer = config.tracer_provider.get_tracer("sufficiency_engine")
         meter = config.meter_provider.get_meter("sufficiency_engine")
         self.assessments = meter.create_counter(

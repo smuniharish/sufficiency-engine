@@ -47,7 +47,7 @@ from agxai.core.models import (
 )
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from ._json import FrozenMapping, FrozenModel
+from ._json import FrozenConfig, FrozenMapping, FrozenModel
 from .exceptions import ConfigurationError, ProvenanceError
 from .models import Answer, ClarificationQuestion, Decision, Diagnostic, Requirement
 from .persistence import SessionScope
@@ -153,10 +153,10 @@ class AuditManifest(FrozenModel):
         return AuditManifest(records=records, artifacts=artifacts)
 
 
-class AuditConfig(BaseModel):
+class AuditConfig(FrozenConfig):
     """Application-owned AGXAI stores and optional observer."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
+    model_config = ConfigDict(arbitrary_types_allowed=True)
 
     store: ProvenanceStore | None = None
     archive: SemanticArchiveABC | None = None
@@ -256,6 +256,7 @@ class AGXAIAudit:
     def __init__(self, config: AuditConfig) -> None:
         if not isinstance(config, AuditConfig):
             raise ConfigurationError("config must be an AuditConfig")
+        config = AuditConfig.model_validate(config)
         self.store = config.store if config.store is not None else InMemoryProvenanceStore()
         self.archive = config.archive if config.archive is not None else InMemorySemanticArchive()
         self.observer = config.observer

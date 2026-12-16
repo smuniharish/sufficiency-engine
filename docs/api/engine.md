@@ -44,6 +44,12 @@ for policy consequences, failure handling, and remaining I/O.
 
 ::: sufficiency_engine.config.Limits
 
+Configuration models are frozen and validate `model_copy(update=...)` values
+including nested `EngineConfig.limits`. `model_copy()` without updates remains
+available. Runtime callbacks and dependency objects are application-owned
+references, not recursively frozen objects. Engine construction revalidates
+injected `EngineDependencies` instances.
+
 ## Deterministic policy
 
 ::: sufficiency_engine.policy.BlockingPolicyRequest
