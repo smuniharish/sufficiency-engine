@@ -148,6 +148,7 @@ _SYSTEM = (
     "answer exactly; otherwise keep it unresolved and request clarification. "
     "Answer history includes rejected, ambiguous and contradictory entries; "
     "they are not accepted evidence. Only an explicit correction resolves a contradiction. "
+    "Keep declined requirements under their existing keys; do not replace them through lineage. "
     "Describe splits, merges, replacements, or retirement explicitly using lineage.\n"
 )
 

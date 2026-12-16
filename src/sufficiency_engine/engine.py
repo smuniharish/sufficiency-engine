@@ -945,6 +945,8 @@ class SufficiencyEngine:
                     raise ModelResponseError(
                         "an unresolved or referenced requirement cannot be retired"
                     )
+            elif any(item.status is RequirementStatus.DECLINED for item in parent_items):
+                raise ModelResponseError("lineage cannot replace a declined requirement")
             elif any(
                 severity[successor.classification] < severity[parent.classification]
                 for successor in successor_items

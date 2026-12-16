@@ -1829,6 +1829,39 @@ async def test_declined_question_is_not_repeated():
     assert calls == 1
 
 
+@pytest.mark.parametrize(
+    ("operation", "parent_keys", "successor_keys"),
+    [
+        ("split", ["platform"], ["os", "runtime"]),
+        ("merge", ["platform", "region"], ["target"]),
+        ("supersede", ["platform"], ["runtime"]),
+    ],
+)
+async def test_lineage_preserves_declines(operation, parent_keys, successor_keys):
+    def decline(payload):
+        question = payload.questions[0]
+        return InteractionResponse(
+            answers=(AnswerSubmission(question_id=question.id, declined=question.requirement_ids),)
+        )
+
+    replacement = {
+        "requirements": [proposal(key=key) for key in successor_keys],
+        "lineage": [
+            {"operation": operation, "parent_keys": parent_keys, "successor_keys": successor_keys}
+        ],
+    }
+    initial = [proposal(key=key) for key in parent_keys]
+    engine = SufficiencyEngine(
+        EngineDependencies(model_call=fake_model(initial, replacement), interrupt_call=decline)
+    )
+    result = await engine.execute(AssessmentRequest(task="Deploy the service"))
+
+    assert result.status is AssessmentStatus.FAILED
+    assert result.errors[-1].code == "model_response_error"
+    assert "declined requirement" in result.errors[-1].message
+    assert result.requirements[0].status is RequirementStatus.DECLINED
+
+
 async def test_approved_safe_assumption_satisfies_only_when_enabled():
     item = proposal(
         necessity="may_assume",

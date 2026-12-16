@@ -99,6 +99,59 @@ async def test_interrupt_resume_uses_same_checkpoint_and_no_standalone_session()
     assert len(calls) == 2
 
 
+async def test_graph_restores_a_checkpointed_response_between_nodes():
+    calls = []
+    engine = SufficiencyEngine(
+        EngineDependencies(model_call=model_with_calls(calls), integrity_key=b"k" * 32)
+    )
+    graph_config = AssessmentGraphConfig(engine=engine, checkpointer=InMemorySaver())
+    graph = build_assessment_graph(graph_config)
+    config = {"configurable": {"thread_id": "response-recovery"}}
+    paused = await graph.ainvoke({"task": "Deploy"}, config)
+    await graph.ainvoke(
+        Command(resume=answer(paused["__interrupt__"][0].value)),
+        config,
+        interrupt_after=["interrupt"],
+    )
+    assert (await graph.aget_state(config)).next == ("apply_response",)
+    assert len(calls) == 1
+
+    restored_graph = build_assessment_graph(graph_config)
+    restored = await restored_graph._graph.ainvoke(None, config)
+    assert AssessmentResult.model_validate(restored["readiness"]).sufficient
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"answers": []},
+        {"payload": None, "seal": None},
+        {"payload": None, "seal": "invalid"},
+    ],
+)
+async def test_graph_does_not_apply_a_response_without_valid_integrity(record):
+    calls = []
+    graph = build_assessment_graph(
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(
+                EngineDependencies(model_call=model_with_calls(calls), integrity_key=b"k" * 32)
+            ),
+            checkpointer=InMemorySaver(),
+        )
+    )
+    config = {"configurable": {"thread_id": "response-integrity"}}
+    await graph.ainvoke({"task": "Deploy"}, config)
+    await graph._graph.aupdate_state(config, {"response": record}, as_node="interrupt")
+
+    with pytest.raises(ConfigurationError, match="checkpointed clarification response"):
+        await graph._graph.ainvoke(None, config)
+    saved = (await graph.aget_state(config)).values["assessment"]
+    assert not saved["answers"]
+    assert saved["iterations"] == 0
+    assert len(calls) == 1
+
+
 async def test_nested_answer_round_trips_through_the_graph_checkpoint_as_json():
     item = {**proposal(), "answer_type": "object"}
     replies = iter((item, {**item, "status": "available", "evidence_quote": "east"}))

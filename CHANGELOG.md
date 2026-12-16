@@ -11,10 +11,14 @@
   [Compatibility](docs/project/compatibility.md#migrating-from-the-published-200-api).
 - JSON-bearing models expose read-only mappings and tuples, including after
   restoration or a validated copy update. JSON dumps still use dictionaries
-  and arrays. Valid existing snapshot and checkpoint wire formats are unchanged.
+  and arrays. This change does not alter snapshot or checkpoint wire formats.
 
 ### Fixes
 
+- Seal queued LangGraph clarification responses before writing them to an
+  adapter checkpoint. Older checkpoints with an unsealed queued response
+  must resume from the preceding interrupt.
+- Reject model-proposed lineage that would replace a declined requirement.
 - Engine, audit, graph, observer, and policy configuration models now share
   validated frozen copy semantics. Runtime constructors also revalidate
   injected config instances, including instances built with `model_construct()`.

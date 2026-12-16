@@ -81,6 +81,10 @@ second standalone session.
 - **Process restart:** with a durable checkpointer, resume the same thread ID.
   The [PostgreSQL recovery example](../examples/postgres-recovery.md) shows this
   across two processes.
+- **Upgrade with an in-flight answer:** a checkpoint between the interrupt
+  and response application must contain a sealed response. If an older
+  checkpoint in that step has an unsealed response, resume from the preceding
+  interrupt checkpoint and resubmit the answer through the host.
 - **Malformed response:** the response is rejected, one iteration is consumed,
   and the subgraph interrupts again with the same questions. When the budget
   runs out, the result is `iteration_limit_reached`. A standalone graph rejects
@@ -120,8 +124,12 @@ second standalone session.
   stores. `get_state` and `aget_state` expose raw checkpoints for inspection;
   their readiness values have not been independently verified by those methods.
 - Accepted responses are audited before reassessment. Checkpointed assessment
-  state is HMAC-sealed; pass the same `integrity_key` to the engine so
-  coordinated modification of the checkpoint and AGXAI stores is detected.
+  state and the adapter's pending response are sealed. The response seal
+  binds it to the assessment, thread, and audit step. Configure a stable
+  host-held `integrity_key` for protection against modified records; without
+  it the seals detect accidental corruption only. Your application must
+  still authorize resumes and protect LangGraph's own resume messages,
+  routing state, and checkpoint serializer.
   The AGXAI run is derived from the session scope, so do not reuse a standalone
   session ID as a graph thread for a different assessment.
 - Start a new independent task in a new graph thread or otherwise establish a

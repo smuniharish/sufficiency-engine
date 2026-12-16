@@ -68,8 +68,9 @@ them, the model must propose a new key with explicit lineage:
 | `retire` | One parent with no successor |
 
 Lineage is checked strictly. A successor cannot weaken its parents'
-classification, an unresolved or referenced requirement cannot be retired, and
-an inactive requirement cannot return under its old key. The resulting
+classification or replace a requirement the user declined. An unresolved
+or referenced requirement cannot be retired, and an inactive requirement
+cannot return under its old key. The resulting
 `RequirementLineage` records are returned in the result's `lineage`, and each
 successor keeps its parents in `parent_ids`.
 

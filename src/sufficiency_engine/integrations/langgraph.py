@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import time
 from collections.abc import Mapping
 from contextvars import ContextVar
@@ -9,11 +10,12 @@ from typing import TypedDict
 from uuid import UUID, uuid4
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.config import get_config
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, Interrupt, interrupt
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
-from .._json import FrozenConfig, FrozenJson, FrozenModel, FrozenObject
+from .._json import FrozenConfig, FrozenModel, FrozenObject, thaw_json
 from .._state import AssessmentState
 from ..engine import SufficiencyEngine
 from ..exceptions import (
@@ -52,7 +54,7 @@ class AssessmentGraphState(FrozenModel):
     session_id: str | None = None
     source_references: tuple[str, ...] | None = None
     assessment: FrozenObject | None = None
-    response: FrozenJson = None
+    response: FrozenObject | None = None
     readiness: FrozenObject | None = None
 
 
@@ -359,18 +361,46 @@ def build_assessment_graph(config: AssessmentGraphConfig) -> _AssessmentGraph:
             return "done"
         return "interrupt"
 
+    def response_seal(assessment: AssessmentState, value: JsonValue) -> str:
+        return engine._state_seal(
+            assessment,
+            {
+                "graph_response": value,
+                "thread_id": get_config()["configurable"].get("thread_id"),
+                "assessment_id": str(assessment.assessment_id),
+                "audit_sequence": assessment.audit_sequence,
+            },
+        )
+
     def interrupt_node(state: AssessmentGraphState) -> dict[str, JsonValue]:
         assessment = engine._unseal(state.assessment)
         value = interrupt(engine._payload(assessment).model_dump(mode="json"))
-        return {"response": value}
+        try:
+            engine._validate_response(value)
+            response = InteractionResponse.model_validate(value)
+            payload = response.model_dump(mode="json", exclude_unset=True)
+            engine._validate_response(payload)
+        except (ValidationError, ClarificationError):
+            payload = None
+        return {"response": {"payload": payload, "seal": response_seal(assessment, payload)}}
 
     async def apply_response(state: AssessmentGraphState) -> dict[str, JsonValue]:
         assessment = engine._unseal(state.assessment)
+        saved = state.response
+        if not isinstance(saved, Mapping) or set(saved) != {"payload", "seal"}:
+            raise ConfigurationError("checkpointed clarification response is not sealed")
+        payload = saved["payload"]
+        engine._validate_response(payload)
+        value = thaw_json(payload)
+        seal = saved["seal"]
+        if not isinstance(seal, str) or not hmac.compare_digest(
+            seal.encode("utf-8"), response_seal(assessment, value).encode("utf-8")
+        ):
+            raise ConfigurationError("checkpointed clarification response integrity check failed")
         await engine._verify_restored_audit(assessment)
         try:
             started = time.perf_counter()
-            engine._validate_response(state.response)
-            response = InteractionResponse.model_validate(state.response)
+            response = InteractionResponse.model_validate(value)
             engine._apply_response(assessment, response)
             if assessment.phase == "discover":
                 engine._prepare_audit(assessment, "answered", terminal=False)
