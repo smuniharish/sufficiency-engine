@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.0.1 - 2026-12-16
+
 ### Breaking changes
 
 - Package-owned domain operations now take one typed input. This includes
