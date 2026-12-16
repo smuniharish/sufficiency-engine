@@ -6,6 +6,14 @@ receives; `InteractionResponse` is what it returns. See
 [Requirements](../guide/concepts/requirements.md) and
 [Clarification](../guide/concepts/clarification.md) for how they fit together.
 
+JSON values in answers, assumptions, choices, and submissions are recursively
+immutable: objects are read-only mappings, arrays are tuples, and scalars
+keep their JSON types. Validation rejects non-string object keys, non-finite
+numbers, and unsupported values. Use `model_dump(mode="json")` for a detached
+tree of ordinary dictionaries and lists, or `model_dump_json()` for JSON
+text. Changing a dump cannot change the model. Validation, deserialization,
+and `model_copy(update=...)` all freeze the resulting values.
+
 ## Results
 
 ::: sufficiency_engine.models.AssessmentResult

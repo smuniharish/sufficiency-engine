@@ -7,9 +7,12 @@ across processes. LangGraph hosts use their checkpointer instead. See
 [Use durable storage](../guide/how-to/durable-storage.md).
 
 ```python
+from sufficiency_engine import EngineDependencies
 from sufficiency_engine import SufficiencyEngine
 
-engine = SufficiencyEngine(model_call=model_call, persistence=MyDatabasePersistence(pool))
+engine = SufficiencyEngine(
+    EngineDependencies(model_call=model_call, persistence=MyDatabasePersistence(pool))
+)
 ```
 
 ::: sufficiency_engine.persistence.PersistenceABC
@@ -21,3 +24,13 @@ engine = SufficiencyEngine(model_call=model_call, persistence=MyDatabasePersiste
 ::: sufficiency_engine.persistence.SessionClaim
 
 ::: sufficiency_engine.persistence.StoredSession
+
+::: sufficiency_engine.persistence.AcquireSessionRequest
+
+::: sufficiency_engine.persistence.RenewSessionRequest
+
+::: sufficiency_engine.persistence.ReleaseSessionRequest
+
+::: sufficiency_engine.persistence.SaveSessionRequest
+
+::: sufficiency_engine.persistence.DeleteStoredSessionRequest

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
@@ -10,83 +9,16 @@ from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from pydantic import (
-    AfterValidator,
+    UUID4,
     AwareDatetime,
-    BaseModel,
-    BeforeValidator,
-    ConfigDict,
     Field,
-    JsonValue,
-    PlainSerializer,
     StrictBool,
-    TypeAdapter,
     field_validator,
     model_validator,
 )
 
+from ._json import FrozenJson, FrozenMapping, FrozenModel
 from .persistence import _OpaqueIdentifier
-
-type _FrozenJson = (
-    str | int | float | bool | tuple[_FrozenJson, ...] | Mapping[str, _FrozenJson] | None
-)
-_JSON_ADAPTER = TypeAdapter(JsonValue)
-
-
-def _freeze_json(value: _FrozenJson) -> _FrozenJson:
-    if isinstance(value, Mapping):
-        return MappingProxyType({key: _freeze_json(item) for key, item in value.items()})
-    if isinstance(value, tuple):
-        return tuple(_freeze_json(item) for item in value)
-    return value
-
-
-def _thaw_json(value: _FrozenJson) -> JsonValue:
-    if isinstance(value, Mapping):
-        return {key: _thaw_json(item) for key, item in value.items()}
-    if isinstance(value, tuple):
-        return [_thaw_json(item) for item in value]
-    return value
-
-
-def _validate_answer_values(value: object) -> object:
-    if isinstance(value, Mapping):
-        return {key: _JSON_ADAPTER.validate_python(item) for key, item in value.items()}
-    return value
-
-
-def _freeze_answer_values(value: Mapping[UUID, _FrozenJson]) -> Mapping[UUID, _FrozenJson]:
-    return MappingProxyType({key: _freeze_json(item) for key, item in value.items()})
-
-
-def _serialize_answer_values(value: Mapping[UUID, _FrozenJson]) -> dict[str, JsonValue]:
-    return {str(key): _thaw_json(item) for key, item in value.items()}
-
-
-def _freeze_approvals(value: Mapping[UUID, bool]) -> Mapping[UUID, bool]:
-    return MappingProxyType(dict(value))
-
-
-def _serialize_approvals(value: Mapping[UUID, bool]) -> dict[str, bool]:
-    return {str(key): item for key, item in value.items()}
-
-
-_AnswerValues = Annotated[
-    Mapping[UUID, _FrozenJson],
-    BeforeValidator(_validate_answer_values),
-    AfterValidator(_freeze_answer_values),
-    PlainSerializer(_serialize_answer_values, when_used="json"),
-]
-_Approvals = Annotated[
-    Mapping[UUID, StrictBool],
-    AfterValidator(_freeze_approvals),
-    PlainSerializer(_serialize_approvals, when_used="json"),
-]
-
-
-class FrozenModel(BaseModel):
-    """A version-independent immutable public value."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
 
 class RequirementClassification(StrEnum):
@@ -192,7 +124,7 @@ class AnswerConstraints(FrozenModel):
     max_length: int | None = Field(default=None, ge=0)
     minimum: float | None = None
     maximum: float | None = None
-    choices: tuple[JsonValue, ...] | None = None
+    choices: tuple[FrozenJson, ...] | None = None
 
     @model_validator(mode="after")
     def check_ranges(self) -> AnswerConstraints:
@@ -266,7 +198,7 @@ class Answer(FrozenModel):
     id: UUID = Field(default_factory=uuid4)
     question_id: UUID
     requirement_id: UUID
-    value: JsonValue = None
+    value: FrozenJson = None
     status: AnswerStatus
     reason: str | None = Field(default=None, max_length=2_048)
 
@@ -277,7 +209,7 @@ class Assumption(FrozenModel):
     id: UUID = Field(default_factory=uuid4)
     requirement_id: UUID
     description: Annotated[str, Field(min_length=1, max_length=2_048)]
-    value: JsonValue
+    value: FrozenJson
     risk: RiskLevel
     reversible: bool
     status: AssumptionStatus = AssumptionStatus.PROPOSED
@@ -331,7 +263,7 @@ class AnswerSubmission(FrozenModel):
     """Values and declines for the requirement slots in one question."""
 
     question_id: UUID
-    values: _AnswerValues = Field(default_factory=lambda: MappingProxyType({}))
+    values: FrozenMapping[UUID, FrozenJson] = Field(default_factory=lambda: MappingProxyType({}))
     declined: tuple[UUID, ...] = ()
     ambiguous: tuple[UUID, ...] = ()
     corrections: tuple[UUID, ...] = ()
@@ -341,7 +273,9 @@ class InteractionResponse(FrozenModel):
     """The host's answers, explicit assumption approvals, or cancellation."""
 
     answers: tuple[AnswerSubmission, ...] = ()
-    assumption_approvals: _Approvals = Field(default_factory=lambda: MappingProxyType({}))
+    assumption_approvals: FrozenMapping[UUID, StrictBool] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
     cancelled: StrictBool = False
 
 
@@ -382,6 +316,19 @@ class AssessmentRequest(FrozenModel):
         if self.response is not None and not self.resume:
             raise ValueError("an explicit response requires resume=True")
         return self
+
+
+class DeleteSessionRequest(FrozenModel):
+    """Delete the session and its provenance in the engine's trusted scope."""
+
+    session_id: _OpaqueIdentifier
+
+
+class DeletePreviewAuditRequest(FrozenModel):
+    """Delete the audit for a preview identified by its returned cleanup handle."""
+
+    session_id: _OpaqueIdentifier
+    run_id: UUID4
 
 
 class AssessmentResult(FrozenModel):
@@ -432,21 +379,23 @@ class AssessmentResult(FrozenModel):
                 raise ValueError("a sufficient result requires an audited decision")
             from .config import Limits
             from .exceptions import DependencyError
-            from .policy import apply_blocking_policy
+            from .policy import BlockingPolicyRequest, apply_blocking_policy
 
             try:
                 evaluated = apply_blocking_policy(
-                    self.requirements,
-                    self.assumptions,
-                    require_optional=self.require_optional,
-                    allow_assumptions=self.allow_assumptions,
-                    unresolved_contradictions=self.unresolved_contradictions,
-                    limits=Limits(
-                        max_requirements=max(256, len(self.requirements)),
-                        max_dependency_edges=max(
-                            2_048, sum(len(item.dependencies) for item in self.requirements)
+                    BlockingPolicyRequest(
+                        requirements=self.requirements,
+                        assumptions=self.assumptions,
+                        require_optional=self.require_optional,
+                        allow_assumptions=self.allow_assumptions,
+                        unresolved_contradictions=self.unresolved_contradictions,
+                        limits=Limits(
+                            max_requirements=max(256, len(self.requirements)),
+                            max_dependency_edges=max(
+                                2_048, sum(len(item.dependencies) for item in self.requirements)
+                            ),
                         ),
-                    ),
+                    )
                 )
             except DependencyError as exc:
                 raise ValueError("a sufficient result has invalid dependencies") from exc

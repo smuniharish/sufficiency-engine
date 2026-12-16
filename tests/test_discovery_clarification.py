@@ -308,25 +308,18 @@ def test_model_mapping_is_bounded_by_its_escaped_json_encoding():
         normalize_response(response, config)
 
 
-def test_model_mapping_preserves_json_scalar_key_normalization():
+def test_model_mapping_does_not_coerce_non_json_object_keys():
     assumption = {
         "description": "Use the supplied values",
         "value": {1: "one", 2.5: "two", False: "no", None: "missing"},
         "risk": "low",
         "reversible": True,
     }
-    response = normalize_response(
-        {"requirements": [proposal(necessity="may_assume", assumption=assumption)]},
-        EngineConfig(),
-    )
-    normalized = response.requirements[0].assumption
-    assert normalized is not None
-    assert normalized.value == {
-        "1": "one",
-        "2.5": "two",
-        "false": "no",
-        "null": "missing",
-    }
+    with pytest.raises(ModelResponseError, match="valid discovery JSON"):
+        normalize_response(
+            {"requirements": [proposal(necessity="may_assume", assumption=assumption)]},
+            EngineConfig(),
+        )
 
 
 async def test_transient_model_retry_is_bounded_and_validation_is_not_retried():

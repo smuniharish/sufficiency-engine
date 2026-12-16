@@ -6,6 +6,7 @@ import json
 from sufficiency_engine import (
     AnswerSubmission,
     AssessmentRequest,
+    EngineDependencies,
     InteractionResponse,
     SufficiencyEngine,
 )
@@ -46,7 +47,7 @@ async def ask_user(payload):
 
 
 async def main():
-    engine = SufficiencyEngine(model_call=model_call, interrupt_call=ask_user)
+    engine = SufficiencyEngine(EngineDependencies(model_call=model_call, interrupt_call=ask_user))
     result = await engine.execute(AssessmentRequest(task="Deploy the billing service."))
     print("Status:", result.status.value)
     print("Sufficient:", result.sufficient)

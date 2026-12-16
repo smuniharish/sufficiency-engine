@@ -19,8 +19,19 @@ from hypothesis import given
 from hypothesis import strategies as st
 from pydantic import JsonValue, ValidationError
 
+from sufficiency_engine import (
+    AcquireSessionRequest,
+    AuditConfig,
+    CommitAuditRequest,
+    DeleteStoredSessionRequest,
+    PrepareAuditRequest,
+    ReleaseSessionRequest,
+    RenewSessionRequest,
+    SaveSessionRequest,
+    VerifyAuditRequest,
+)
 from sufficiency_engine._state import AssessmentState
-from sufficiency_engine.exceptions import ProvenanceError, SerializationError, SessionConflictError
+from sufficiency_engine.exceptions import ProvenanceError, SessionConflictError
 from sufficiency_engine.models import (
     Answer,
     AnswerStatus,
@@ -76,31 +87,40 @@ def test_legacy_state_with_invalid_answers_fails_validation():
 
 async def test_storage_is_scoped_revision_checked_and_copy_isolated():
     store = InMemoryPersistence()
-    claim = await store.acquire(scope(), uuid4(), 60)
+    claim = await store.acquire(
+        AcquireSessionRequest(scope=scope(), owner=uuid4(), lease_seconds=60)
+    )
     original: dict[str, JsonValue] = {"nested": {"items": [0, "no"]}}
-    saved = await store.save(scope(), original, expected_revision=None, claim=claim)
+    saved = await store.save(
+        SaveSessionRequest(scope=scope(), state=original, expected_revision=None, claim=claim)
+    )
     nested = original["nested"]
     assert isinstance(nested, dict)
     items = nested["items"]
     assert isinstance(items, list)
     items.append("changed")
-    saved_nested = saved.state["nested"]
-    assert isinstance(saved_nested, dict)
-    saved_items = saved_nested["items"]
-    assert isinstance(saved_items, list)
-    saved_items.append("also changed")
+    detached = saved.model_dump(mode="json")["state"]
+    detached["nested"]["items"].append("also changed")
     loaded = await store.load(scope())
     assert loaded is not None
-    assert loaded.state == {"nested": {"items": [0, "no"]}}
+    assert loaded.model_dump(mode="json")["state"] == {"nested": {"items": [0, "no"]}}
     assert await store.load(scope("other")) is None
     with pytest.raises(SessionConflictError, match="revision"):
-        await store.save(scope(), {}, expected_revision=None, claim=claim)
-    with pytest.raises(SerializationError):
-        await store.save(scope(), {"invalid": float("nan")}, expected_revision=1, claim=claim)
-    updated = await store.save(scope(), {"ok": True}, expected_revision=1, claim=claim)
+        await store.save(
+            SaveSessionRequest(scope=scope(), state={}, expected_revision=None, claim=claim)
+        )
+    with pytest.raises(ValidationError, match="finite JSON"):
+        await store.save(
+            SaveSessionRequest(
+                scope=scope(), state={"invalid": float("nan")}, expected_revision=1, claim=claim
+            )
+        )
+    updated = await store.save(
+        SaveSessionRequest(scope=scope(), state={"ok": True}, expected_revision=1, claim=claim)
+    )
     assert updated.revision == 2
-    await store.delete(scope(), expected_revision=2, claim=claim)
-    await store.release(scope(), claim)
+    await store.delete(DeleteStoredSessionRequest(scope=scope(), expected_revision=2, claim=claim))
+    await store.release(ReleaseSessionRequest(scope=scope(), claim=claim))
     assert await store.load(scope()) is None
 
 
@@ -108,23 +128,34 @@ async def test_claims_reject_concurrent_writers_and_recover_after_expiry(monkeyp
     store = InMemoryPersistence()
     clock = [100.0]
     monkeypatch.setattr("sufficiency_engine.persistence.time.monotonic", lambda: clock[0])
-    first = await store.acquire(scope(), uuid4(), 2)
+    first = await store.acquire(
+        AcquireSessionRequest(scope=scope(), owner=uuid4(), lease_seconds=2)
+    )
     with pytest.raises(SessionConflictError):
-        await store.acquire(scope(), uuid4(), 2)
+        await store.acquire(AcquireSessionRequest(scope=scope(), owner=uuid4(), lease_seconds=2))
     clock[0] = 103.0
-    second = await store.acquire(scope(), uuid4(), 2)
+    second = await store.acquire(
+        AcquireSessionRequest(scope=scope(), owner=uuid4(), lease_seconds=2)
+    )
     assert second.fence > first.fence
     with pytest.raises(SessionConflictError):
-        await store.save(scope(), {}, expected_revision=None, claim=first)
-    await store.release(scope(), first)
-    await store.renew(scope(), second, 2)
-    await store.save(scope(), {}, expected_revision=None, claim=second)
+        await store.save(
+            SaveSessionRequest(scope=scope(), state={}, expected_revision=None, claim=first)
+        )
+    await store.release(ReleaseSessionRequest(scope=scope(), claim=first))
+    await store.renew(RenewSessionRequest(scope=scope(), claim=second, lease_seconds=2))
+    await store.save(
+        SaveSessionRequest(scope=scope(), state={}, expected_revision=None, claim=second)
+    )
 
 
 async def test_parallel_claims_have_exactly_one_writer():
     store = InMemoryPersistence()
     results = await asyncio.gather(
-        *(store.acquire(scope(), uuid4(), 60) for _ in range(10)),
+        *(
+            store.acquire(AcquireSessionRequest(scope=scope(), owner=uuid4(), lease_seconds=60))
+            for _ in range(10)
+        ),
         return_exceptions=True,
     )
     assert sum(not isinstance(result, BaseException) for result in results) == 1
@@ -136,14 +167,16 @@ def intent(audit, item=None):
         key="platform", description="Platform", classification=RequirementClassification.MANDATORY
     )
     return audit.prepare(
-        scope=scope(),
-        run_id=uuid4(),
-        assessment_id=uuid4(),
-        started_at=datetime.now(UTC),
-        step=0,
-        action="insufficient",
-        requirements=[requirement],
-        terminal=True,
+        PrepareAuditRequest(
+            scope=scope(),
+            run_id=uuid4(),
+            assessment_id=uuid4(),
+            started_at=datetime.now(UTC),
+            step=0,
+            action="insufficient",
+            requirements=[requirement],
+            terminal=True,
+        )
     )
 
 
@@ -157,14 +190,14 @@ def verification_arguments(pending):
         "link_ids": tuple(item.id for item in pending.links),
         "interaction_ids": tuple[UUID, ...](),
         "terminal_action": "insufficient",
-        "manifest": AuditManifest.from_intent(pending),
+        "manifest": AuditManifest().extend(pending),
         "step": 0,
     }
 
 
 @pytest.mark.parametrize("collision", ["records", "artifacts", "cross-type"])
 def test_manifest_rejects_ambiguous_intent_identifiers(collision):
-    pending = intent(AGXAIAudit())
+    pending = intent(AGXAIAudit(AuditConfig()))
     if collision == "records":
         pending = pending.model_copy(update={"links": (*pending.links, pending.links[0])})
     elif collision == "artifacts":
@@ -176,7 +209,7 @@ def test_manifest_rejects_ambiguous_intent_identifiers(collision):
             }
         )
     with pytest.raises(ProvenanceError, match="ambiguous"):
-        AuditManifest.from_intent(pending)
+        AuditManifest().extend(pending)
 
 
 @pytest.mark.parametrize(
@@ -195,16 +228,16 @@ def test_manifest_rejects_ambiguous_intent_identifiers(collision):
     ],
 )
 async def test_provenance_verification_rejects_invalid_expectations(problem):
-    audit = AGXAIAudit()
+    audit = AGXAIAudit(AuditConfig())
     pending = intent(audit)
-    await audit.commit(pending, scope=scope())
+    await audit.commit(CommitAuditRequest(intent=pending, scope=scope()))
     evidence_ids: tuple[UUID, ...] = tuple(item.id for item in pending.evidence)
     decision_ids: tuple[UUID, ...] = (
         *(item.id for item in pending.requirement_decisions),
         pending.decision.id,
     )
     link_ids: tuple[UUID, ...] = tuple(item.id for item in pending.links)
-    full_manifest = AuditManifest.from_intent(pending)
+    full_manifest = AuditManifest().extend(pending)
     manifest: AuditManifest | None = full_manifest
     step: int | None = 0
     commitment: str | None = None
@@ -229,26 +262,29 @@ async def test_provenance_verification_rejects_invalid_expectations(problem):
         commitment = "not-the-recorded-commitment"
     else:
         started_at = pending.execution.started_at + timedelta(seconds=1)
-    with pytest.raises(ProvenanceError):
+    error = ValidationError if problem == "no-manifest" else ProvenanceError
+    with pytest.raises(error):
         await audit.verify(
-            scope=scope(),
-            run_id=pending.execution.context.run_id,
-            assessment_id=UUID(str(pending.decision.metadata["assessment_id"])),
-            evidence_ids=evidence_ids,
-            decision_ids=decision_ids,
-            link_ids=link_ids,
-            interaction_ids=(),
-            terminal_action="insufficient",
-            manifest=manifest,
-            step=step,
-            started_at=started_at,
-            state_commitment=commitment,
+            VerifyAuditRequest(
+                scope=scope(),
+                run_id=pending.execution.context.run_id,
+                assessment_id=UUID(str(pending.decision.metadata["assessment_id"])),
+                evidence_ids=evidence_ids,
+                decision_ids=decision_ids,
+                link_ids=link_ids,
+                interaction_ids=(),
+                terminal_action="insufficient",
+                manifest=manifest,  # type: ignore[bad-argument-type]
+                step=step,
+                started_at=started_at,
+                state_commitment=commitment,
+            )
         )
 
 
 @pytest.mark.parametrize("problem", ["execution-status", "terminal-action", "artifact-type"])
 async def test_provenance_verification_rejects_semantically_inconsistent_intent(problem):
-    audit = AGXAIAudit()
+    audit = AGXAIAudit(AuditConfig())
     pending = intent(audit)
     if problem == "execution-status":
         pending = pending.model_copy(
@@ -264,31 +300,34 @@ async def test_provenance_verification_rejects_semantically_inconsistent_intent(
         )
     else:
         wrong_type = pending.evidence[0].model_copy(update={"id": pending.decision.id})
-        pending = pending.model_copy(update={"decision": wrong_type})
-    await audit.commit(pending, scope=scope())
+        with pytest.raises(ValidationError, match="decision"):
+            pending.model_copy(update={"decision": wrong_type})
+        fields = {name: getattr(pending, name) for name in type(pending).model_fields}
+        pending = type(pending).model_construct(**{**fields, "decision": wrong_type})
+    await audit.commit(CommitAuditRequest(intent=pending, scope=scope()))
     with pytest.raises(ProvenanceError, match="does not match"):
-        await audit.verify(**verification_arguments(pending))
+        await audit.verify(VerifyAuditRequest(**verification_arguments(pending)))
 
 
 @pytest.mark.parametrize("target", ["store", "archive"])
 async def test_unexpected_record_in_the_assessment_run_is_rejected(target):
-    audit = AGXAIAudit()
+    audit = AGXAIAudit(AuditConfig())
     pending = intent(audit)
-    await audit.commit(pending, scope=scope())
+    await audit.commit(CommitAuditRequest(intent=pending, scope=scope()))
     if target == "store":
         await audit.store.write(pending.execution.model_copy(update={"id": uuid4()}))
     else:
         await audit.archive.record(pending.evidence[0].model_copy(update={"id": uuid4()}))
     with pytest.raises(ProvenanceError, match="unexpected records"):
-        await audit.verify(**verification_arguments(pending))
+        await audit.verify(VerifyAuditRequest(**verification_arguments(pending)))
 
 
 async def test_records_of_another_run_in_the_same_store_are_ignored():
-    audit = AGXAIAudit()
+    audit = AGXAIAudit(AuditConfig())
     pending = intent(audit)
-    await audit.commit(pending, scope=scope())
-    await audit.commit(intent(audit), scope=scope())
-    await audit.verify(**verification_arguments(pending))
+    await audit.commit(CommitAuditRequest(intent=pending, scope=scope()))
+    await audit.commit(CommitAuditRequest(intent=intent(audit), scope=scope()))
+    await audit.verify(VerifyAuditRequest(**verification_arguments(pending)))
 
 
 async def test_provenance_verification_rejects_a_store_that_exceeds_page_limit():
@@ -300,9 +339,9 @@ async def test_provenance_verification_rejects_a_store_that_exceeds_page_limit()
                 yield item
 
     store = OversizedPageStore()
-    audit = AGXAIAudit(store=store)
+    audit = AGXAIAudit(AuditConfig(store=store))
     pending = intent(audit)
-    await audit.commit(pending, scope=scope())
+    await audit.commit(CommitAuditRequest(intent=pending, scope=scope()))
     store.extra = tuple(pending.execution.model_copy(update={"id": uuid4()}) for _ in range(129))
     arguments = verification_arguments(pending)
     manifest = arguments["manifest"]
@@ -316,30 +355,37 @@ async def test_provenance_verification_rejects_a_store_that_exceeds_page_limit()
         }
     )
     with pytest.raises(ProvenanceError, match="pagination"):
-        await audit.verify(**arguments)
+        await audit.verify(VerifyAuditRequest(**arguments))
 
 
 async def test_unstarted_verification_surfaces_archive_failure():
     class UnavailableArchive(InMemorySemanticArchive):
-        async def get(self, artifact_id, *, context):
+        async def get(self, request):
             raise RuntimeError("private storage details")
 
-    audit = AGXAIAudit(archive=UnavailableArchive())
+    audit = AGXAIAudit(AuditConfig(archive=UnavailableArchive()))
     with pytest.raises(ProvenanceError, match="verification failed") as raised:
         await audit._verify_unstarted(scope=scope(), run_id=uuid4(), assessment_id=uuid4())
     assert "private" not in str(raised.value)
 
 
 async def test_real_agxai_artifacts_lineage_explanation_and_idempotent_replay():
-    audit = AGXAIAudit()
+    audit = AGXAIAudit(AuditConfig())
     pending = intent(audit)
-    await audit.commit(pending, scope=scope())
-    await audit.commit(pending, scope=scope())
+    await audit.commit(CommitAuditRequest(intent=pending, scope=scope()))
+    await audit.commit(CommitAuditRequest(intent=pending, scope=scope()))
     context = pending.execution.context
     artifacts = await audit.archive.list_run(context=context)
     assert len(artifacts) == len(pending.evidence) + len(pending.requirement_decisions) + 1
-    assert isinstance(await audit.archive.get(pending.evidence[0].id, context=context), Evidence)
-    decision = await audit.archive.get(pending.decision.id, context=context)
+    assert isinstance(
+        await audit.archive.get(
+            RecordLookup(entity_id=str(pending.evidence[0].id), context=context)
+        ),
+        Evidence,
+    )
+    decision = await audit.archive.get(
+        RecordLookup(entity_id=str(pending.decision.id), context=context)
+    )
     assert isinstance(decision, XAIDecision)
     parents = await audit.store.parents(
         RecordLookup(entity_id=str(pending.decision.id), context=context)
@@ -369,7 +415,7 @@ async def test_real_agxai_artifacts_lineage_explanation_and_idempotent_replay():
 
 
 async def test_repeated_answer_slots_keep_distinct_stable_evidence_and_validation():
-    audit = AGXAIAudit()
+    audit = AGXAIAudit(AuditConfig())
     assessment_id = uuid4()
     requirement_id = uuid4()
     question = ClarificationQuestion(
@@ -398,22 +444,26 @@ async def test_repeated_answer_slots_keep_distinct_stable_evidence_and_validatio
         source_evidence_ids=(first_evidence,),
     )
     pending = audit.prepare(
-        scope=scope(),
-        run_id=uuid4(),
-        assessment_id=assessment_id,
-        started_at=datetime.now(UTC),
-        step=1,
-        action="insufficient",
-        requirements=[requirement],
-        questions=[question],
-        answers=[first, second],
-        terminal=True,
+        PrepareAuditRequest(
+            scope=scope(),
+            run_id=uuid4(),
+            assessment_id=assessment_id,
+            started_at=datetime.now(UTC),
+            step=1,
+            action="insufficient",
+            requirements=[requirement],
+            questions=[question],
+            answers=[first, second],
+            terminal=True,
+        )
     )
-    await audit.commit(pending, scope=scope())
-    await audit.commit(pending, scope=scope())
+    await audit.commit(CommitAuditRequest(intent=pending, scope=scope()))
+    await audit.commit(CommitAuditRequest(intent=pending, scope=scope()))
     context = pending.execution.context
     for evidence_id, answer in ((first_evidence, first), (second_evidence, second)):
-        evidence = await audit.archive.get(evidence_id, context=context)
+        evidence = await audit.archive.get(
+            RecordLookup(entity_id=str(evidence_id), context=context)
+        )
         assert isinstance(evidence, Evidence) and evidence.source is not None
         assert evidence.source.source_id == answer.id
         assert evidence.metadata["validation_status"] == answer.status.value
@@ -424,45 +474,49 @@ async def test_repeated_answer_slots_keep_distinct_stable_evidence_and_validatio
 
 
 def test_audit_rejects_a_question_without_a_known_requirement():
-    audit = AGXAIAudit()
+    audit = AGXAIAudit(AuditConfig())
     question = ClarificationQuestion(requirement_ids=(uuid4(),), text="Question", reason="Reason")
     with pytest.raises(ProvenanceError, match="unknown requirement"):
         audit.prepare(
-            scope=scope(),
-            run_id=uuid4(),
-            assessment_id=uuid4(),
-            started_at=datetime.now(UTC),
-            step=0,
-            action="pending",
-            requirements=[],
-            questions=[question],
-            terminal=False,
+            PrepareAuditRequest(
+                scope=scope(),
+                run_id=uuid4(),
+                assessment_id=uuid4(),
+                started_at=datetime.now(UTC),
+                step=0,
+                action="pending",
+                requirements=[],
+                questions=[question],
+                terminal=False,
+            )
         )
 
 
 async def test_provenance_verification_checks_identity_type_and_unrelated_artifacts():
-    audit = AGXAIAudit()
+    audit = AGXAIAudit(AuditConfig())
     pending = intent(audit)
-    await audit.commit(pending, scope=scope())
+    await audit.commit(CommitAuditRequest(intent=pending, scope=scope()))
     context = pending.execution.context
     evidence_ids = tuple(item.id for item in pending.evidence)
     link_ids = tuple(item.id for item in pending.links)
 
     async def verify(evidence: tuple[UUID, ...], links: tuple[UUID, ...]) -> None:
         await audit.verify(
-            scope=scope(),
-            run_id=context.run_id,
-            assessment_id=UUID(str(pending.decision.metadata["assessment_id"])),
-            evidence_ids=evidence,
-            decision_ids=(
-                *(item.id for item in pending.requirement_decisions),
-                pending.decision.id,
-            ),
-            link_ids=links,
-            interaction_ids=(),
-            terminal_action="insufficient",
-            manifest=AuditManifest.from_intent(pending),
-            step=0,
+            VerifyAuditRequest(
+                scope=scope(),
+                run_id=context.run_id,
+                assessment_id=UUID(str(pending.decision.metadata["assessment_id"])),
+                evidence_ids=evidence,
+                decision_ids=(
+                    *(item.id for item in pending.requirement_decisions),
+                    pending.decision.id,
+                ),
+                link_ids=links,
+                interaction_ids=(),
+                terminal_action="insufficient",
+                manifest=AuditManifest().extend(pending),
+                step=0,
+            )
         )
 
     with pytest.raises(ProvenanceError, match="incomplete"):
@@ -509,27 +563,29 @@ async def test_provenance_verification_checks_identity_type_and_unrelated_artifa
 
 async def test_provenance_verification_surfaces_store_read_failure():
     class UnavailableArchive(InMemorySemanticArchive):
-        async def get(self, artifact_id, *, context):
+        async def get(self, request):
             raise RuntimeError("private storage details")
 
-    audit = AGXAIAudit(archive=UnavailableArchive())
+    audit = AGXAIAudit(AuditConfig(archive=UnavailableArchive()))
     pending = intent(audit)
-    await audit.commit(pending, scope=scope())
+    await audit.commit(CommitAuditRequest(intent=pending, scope=scope()))
     with pytest.raises(ProvenanceError, match="verification failed") as raised:
         await audit.verify(
-            scope=scope(),
-            run_id=pending.execution.context.run_id,
-            assessment_id=UUID(str(pending.decision.metadata["assessment_id"])),
-            evidence_ids=tuple(item.id for item in pending.evidence),
-            decision_ids=(
-                *(item.id for item in pending.requirement_decisions),
-                pending.decision.id,
-            ),
-            link_ids=tuple(item.id for item in pending.links),
-            interaction_ids=(),
-            terminal_action="insufficient",
-            manifest=AuditManifest.from_intent(pending),
-            step=0,
+            VerifyAuditRequest(
+                scope=scope(),
+                run_id=pending.execution.context.run_id,
+                assessment_id=UUID(str(pending.decision.metadata["assessment_id"])),
+                evidence_ids=tuple(item.id for item in pending.evidence),
+                decision_ids=(
+                    *(item.id for item in pending.requirement_decisions),
+                    pending.decision.id,
+                ),
+                link_ids=tuple(item.id for item in pending.links),
+                interaction_ids=(),
+                terminal_action="insufficient",
+                manifest=AuditManifest().extend(pending),
+                step=0,
+            )
         )
     assert "private" not in str(raised.value)
 
@@ -561,9 +617,9 @@ async def test_provenance_verification_reads_short_pages_and_detects_late_duplic
                 yield record
 
     store = ShortPageStore()
-    audit = AGXAIAudit(store=store)
+    audit = AGXAIAudit(AuditConfig(store=store))
     pending = intent(audit)
-    await audit.commit(pending, scope=scope())
+    await audit.commit(CommitAuditRequest(intent=pending, scope=scope()))
     store.duplicate_at = 1 + len(pending.events) + len(pending.links)
     store.extra = pending.execution if duplicate else None
     kwargs = {
@@ -575,14 +631,14 @@ async def test_provenance_verification_reads_short_pages_and_detects_late_duplic
         "link_ids": tuple(item.id for item in pending.links),
         "interaction_ids": (),
         "terminal_action": "insufficient",
-        "manifest": AuditManifest.from_intent(pending),
+        "manifest": AuditManifest().extend(pending),
         "step": 0,
     }
     if duplicate:
         with pytest.raises(ProvenanceError, match="ambiguous"):
-            await audit.verify(**kwargs)
+            await audit.verify(VerifyAuditRequest(**kwargs))
     else:
-        await audit.verify(**kwargs)
+        await audit.verify(VerifyAuditRequest(**kwargs))
     assert len(store.offsets) > 2
     assert store.duplicate_at in store.offsets
 
@@ -600,19 +656,21 @@ class FlakyArchive(InMemorySemanticArchive):
 
 
 async def test_failed_provenance_is_explicit_and_the_same_intent_is_replayable():
-    audit = AGXAIAudit(archive=FlakyArchive())
+    audit = AGXAIAudit(AuditConfig(archive=FlakyArchive()))
     pending = intent(audit)
     with pytest.raises(ProvenanceError, match="required AGXAI provenance write failed"):
-        await audit.commit(pending, scope=scope())
-    await audit.commit(pending, scope=scope())
-    assert await audit.archive.get(pending.decision.id, context=pending.execution.context)
+        await audit.commit(CommitAuditRequest(intent=pending, scope=scope()))
+    await audit.commit(CommitAuditRequest(intent=pending, scope=scope()))
+    assert await audit.archive.get(
+        RecordLookup(entity_id=str(pending.decision.id), context=pending.execution.context)
+    )
 
 
 async def test_mismatched_audit_scope_is_rejected():
-    audit = AGXAIAudit()
+    audit = AGXAIAudit(AuditConfig())
     pending = intent(audit)
     with pytest.raises(ProvenanceError, match="scope"):
-        await audit.commit(pending, scope=scope(tenant="other"))
+        await audit.commit(CommitAuditRequest(intent=pending, scope=scope(tenant="other")))
     assert not await audit.archive.list_run(
         context=ExecutionContext(
             application_id="app",
@@ -627,57 +685,77 @@ async def test_mismatched_audit_scope_is_rejected():
 async def test_claim_leases_must_be_positive_and_finite(lease_seconds):
     store = InMemoryPersistence()
     with pytest.raises(ValueError, match="lease_seconds"):
-        await store.acquire(scope(), uuid4(), lease_seconds)
-    claim = await store.acquire(scope(), uuid4(), 60)
+        await store.acquire(
+            AcquireSessionRequest(scope=scope(), owner=uuid4(), lease_seconds=lease_seconds)
+        )
+    claim = await store.acquire(
+        AcquireSessionRequest(scope=scope(), owner=uuid4(), lease_seconds=60)
+    )
     with pytest.raises(ValueError, match="lease_seconds"):
-        await store.renew(scope(), claim, lease_seconds)
+        await store.renew(
+            RenewSessionRequest(scope=scope(), claim=claim, lease_seconds=lease_seconds)
+        )
 
 
 @pytest.mark.parametrize("state", [["not", "an", "object"], {1: "non-string key"}])
 async def test_state_must_round_trip_as_a_json_object(state):
     store = InMemoryPersistence()
-    claim = await store.acquire(scope(), uuid4(), 60)
-    with pytest.raises(SerializationError, match="not JSON serializable"):
-        await store.save(scope(), state, expected_revision=None, claim=claim)
+    claim = await store.acquire(
+        AcquireSessionRequest(scope=scope(), owner=uuid4(), lease_seconds=60)
+    )
+    with pytest.raises(ValidationError, match="JSON object"):
+        await store.save(
+            SaveSessionRequest(scope=scope(), state=state, expected_revision=None, claim=claim)
+        )
     assert await store.load(scope()) is None
 
 
 async def test_stale_claims_and_revisions_cannot_renew_or_delete():
     store = InMemoryPersistence()
-    claim = await store.acquire(scope(), uuid4(), 60)
-    await store.save(scope(), {"ok": True}, expected_revision=None, claim=claim)
+    claim = await store.acquire(
+        AcquireSessionRequest(scope=scope(), owner=uuid4(), lease_seconds=60)
+    )
+    await store.save(
+        SaveSessionRequest(scope=scope(), state={"ok": True}, expected_revision=None, claim=claim)
+    )
     with pytest.raises(SessionConflictError, match="revision changed"):
-        await store.delete(scope(), expected_revision=2, claim=claim)
-    await store.release(scope(), claim)
+        await store.delete(
+            DeleteStoredSessionRequest(scope=scope(), expected_revision=2, claim=claim)
+        )
+    await store.release(ReleaseSessionRequest(scope=scope(), claim=claim))
     with pytest.raises(SessionConflictError, match="expired or superseded"):
-        await store.renew(scope(), claim, 60)
+        await store.renew(RenewSessionRequest(scope=scope(), claim=claim, lease_seconds=60))
     with pytest.raises(SessionConflictError, match="expired or superseded"):
-        await store.delete(scope(), expected_revision=1, claim=claim)
+        await store.delete(
+            DeleteStoredSessionRequest(scope=scope(), expected_revision=1, claim=claim)
+        )
     assert await store.load(scope()) is not None
 
 
 async def test_archive_rejects_ambiguous_artifact_ids_within_a_run():
-    audit = AGXAIAudit()
+    audit = AGXAIAudit(AuditConfig())
     pending = intent(audit)
     evidence = pending.evidence[0]
     await audit.archive.record(evidence)
     await audit.archive.record(pending.decision.model_copy(update={"id": evidence.id}))
     with pytest.raises(LookupError, match="ambiguous"):
-        await audit.archive.get(evidence.id, context=pending.execution.context)
+        await audit.archive.get(
+            RecordLookup(entity_id=str(evidence.id), context=pending.execution.context)
+        )
 
 
 @pytest.mark.parametrize(
     ("options", "error", "message"),
     [
         ({"operation_timeout": 0}, ValueError, "operation_timeout"),
-        ({"observer": object()}, TypeError, "observability provider"),
-        ({"store": object()}, TypeError, "provenance store"),
-        ({"archive": object()}, TypeError, "semantic archive"),
+        ({"observer": object()}, ValidationError, "observer"),
+        ({"store": object()}, ValidationError, "store"),
+        ({"archive": object()}, ValidationError, "archive"),
     ],
 )
 def test_invalid_audit_configuration_is_rejected(options, error, message):
     with pytest.raises(error, match=message):
-        AGXAIAudit(**options)
+        AGXAIAudit(AuditConfig(**options))
 
 
 @pytest.mark.parametrize(
@@ -685,19 +763,21 @@ def test_invalid_audit_configuration_is_rejected(options, error, message):
 )
 def test_audit_timeout_must_be_finite_positive_and_not_boolean(timeout):
     with pytest.raises(ValueError, match="operation_timeout"):
-        AGXAIAudit(operation_timeout=timeout)
+        AGXAIAudit(AuditConfig(operation_timeout=timeout))
 
 
 def test_unsupported_audit_action_is_rejected():
-    audit = AGXAIAudit()
+    audit = AGXAIAudit(AuditConfig())
     with pytest.raises(ValueError, match="unsupported audit action"):
         audit.prepare(
-            scope=scope(),
-            run_id=uuid4(),
-            assessment_id=uuid4(),
-            started_at=datetime.now(UTC),
-            step=0,
-            action="executed",
-            requirements=[],
-            terminal=False,
+            PrepareAuditRequest(
+                scope=scope(),
+                run_id=uuid4(),
+                assessment_id=uuid4(),
+                started_at=datetime.now(UTC),
+                step=0,
+                action="executed",
+                requirements=[],
+                terminal=False,
+            )
         )

@@ -21,17 +21,53 @@ release (1.x to 2.0) removes or changes it incompatibly, and the
 [changelog](changelog.md) lists every such change with what to update. Minor
 releases only add to it; patch releases do not change it. Names that start with an underscore are private.
 
+## Migrating from the published 2.0.0 API
+
+The development branch contains breaking API changes for the next major
+release. Follow the [2.0.0 documentation](https://sufficiency-engine.readthedocs.io/en/v2.0.0/)
+if you are still running the published version. When upgrading, migrate each
+domain operation to its typed input:
+
+| Published 2.0.0 | Development API |
+| --- | --- |
+| `SufficiencyEngine(model_call=..., config=..., ...)` | `SufficiencyEngine(EngineDependencies(model_call=..., config=..., ...))` |
+| `engine.execute(AssessmentRequest(...))` | Unchanged |
+| `engine.delete_session(session_id)` | `engine.delete_session(DeleteSessionRequest(session_id=session_id))` |
+| `engine.delete_preview_audit(session_id=..., run_id=...)` | `engine.delete_preview_audit(DeletePreviewAuditRequest(session_id=..., run_id=...))` |
+| `build_assessment_graph(engine, checkpointer=...)` | `build_assessment_graph(AssessmentGraphConfig(engine=engine, checkpointer=...))` |
+| `OpenTelemetryObserver(tracer_provider=..., meter_provider=...)` | `OpenTelemetryObserver(OpenTelemetryObserverConfig(tracer_provider=..., meter_provider=...))` |
+| `AGXAIAudit(store=..., archive=..., ...)` | `AGXAIAudit(AuditConfig(store=..., archive=..., ...))` |
+| `audit.prepare(...)`, `audit.commit(intent, scope=...)`, `audit.verify(...)` | Pass `PrepareAuditRequest`, `CommitAuditRequest`, or `VerifyAuditRequest`, respectively |
+| `AuditManifest.from_intent(intent, previous=...)` | `previous_manifest.extend(intent)` (start with `AuditManifest()`) |
+| Persistence adapter methods with separate scope, revision, or claim arguments | Implement the typed inputs in [Storage](../api/storage.md); `load(SessionScope(...))` is unchanged |
+| Archive `get(artifact_id, context=...)` | `get(RecordLookup(context=..., entity_id=str(artifact_id)))`; `list_run` and `delete_run` take one `ExecutionContext`, and `delete_run` returns a count |
+| `apply_blocking_policy(requirements, ...)`, `transition_requirement(requirement, target=...)` | Pass `BlockingPolicyRequest` or `TransitionRequirementRequest`, respectively |
+
+`EngineConfig` still controls assessment behavior and `Limits` still bounds
+resource use. LangGraph's framework methods and checkpoint wire format are
+unchanged. For answers, assumptions, choices, and stored state, use read-only
+mapping and tuple operations in memory. To edit or serialize data, first call
+`model_dump(mode="json")` for a detached copy. The JSON layout and state seal
+are unchanged for existing valid data.
+
 ## Migrating from 1.x
 
 Construct a request for every execution, and move individual policy settings
 to `EngineConfig`:
 
 ```python
-from sufficiency_engine import AssessmentRequest, EngineConfig, SufficiencyEngine
+from sufficiency_engine import (
+    AssessmentRequest,
+    EngineConfig,
+    EngineDependencies,
+    SufficiencyEngine,
+)
 
 engine = SufficiencyEngine(
-    model_call=model_call,
-    config=EngineConfig(max_iterations=5, require_optional=False),
+    EngineDependencies(
+        model_call=model_call,
+        config=EngineConfig(max_iterations=5, require_optional=False),
+    )
 )
 result = await engine.execute(AssessmentRequest(task=task, session_id=session_id, resume=True))
 ```

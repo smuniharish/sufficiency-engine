@@ -10,15 +10,19 @@ keep an audit trail, configure three application-owned stores:
 | Semantic archive | `SemanticArchiveABC` | AGXAI evidence and decision artifacts |
 
 ```python
-from sufficiency_engine import AGXAIAudit, SufficiencyEngine
+from sufficiency_engine import AGXAIAudit, AuditConfig, EngineDependencies, SufficiencyEngine
 
 engine = SufficiencyEngine(
-    model_call=model_call,
-    interrupt_call=interrupt_call,
-    persistence=MySessionStore(pool),
-    audit=AGXAIAudit(store=MyProvenanceStore(pool), archive=MySemanticArchive(pool)),
-    application_id="deployments",
-    tenant_id=tenant_id,
+    EngineDependencies(
+        model_call=model_call,
+        interrupt_call=interrupt_call,
+        persistence=MySessionStore(pool),
+        audit=AGXAIAudit(
+            AuditConfig(store=MyProvenanceStore(pool), archive=MySemanticArchive(pool))
+        ),
+        application_id="deployments",
+        tenant_id=tenant_id,
+    )
 )
 ```
 
@@ -44,8 +48,8 @@ database, that usually means:
 ## Implement the semantic archive
 
 Subclass `SemanticArchiveABC`. It is an AGXAI plugin: `record(artifact)`
-receives each evidence and decision artifact, and `get`, `list_run`, and
-`delete_run` read and delete them within an AGXAI `ExecutionContext`;
+receives each evidence and decision artifact. `get` receives AGXAI's
+`RecordLookup`; `list_run` and `delete_run` receive an AGXAI `ExecutionContext`.
 `delete_run` returns how many artifacts it deleted. Writes
 must be idempotent by artifact ID and scoped by application, tenant, and run.
 

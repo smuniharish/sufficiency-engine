@@ -6,8 +6,19 @@ import time
 
 from opentelemetry.metrics import MeterProvider
 from opentelemetry.trace import Status, StatusCode, TracerProvider
+from pydantic import BaseModel, ConfigDict
 
+from ..exceptions import ConfigurationError
 from ..telemetry import Observation
+
+
+class OpenTelemetryObserverConfig(BaseModel):
+    """Explicit application-owned OpenTelemetry providers."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
+
+    tracer_provider: TracerProvider
+    meter_provider: MeterProvider
 
 
 class OpenTelemetryObserver:
@@ -18,9 +29,11 @@ class OpenTelemetryObserver:
     configure AGXAI's own observability provider separately on ``AGXAIAudit``.
     """
 
-    def __init__(self, *, tracer_provider: TracerProvider, meter_provider: MeterProvider) -> None:
-        self.tracer = tracer_provider.get_tracer("sufficiency_engine")
-        meter = meter_provider.get_meter("sufficiency_engine")
+    def __init__(self, config: OpenTelemetryObserverConfig) -> None:
+        if not isinstance(config, OpenTelemetryObserverConfig):
+            raise ConfigurationError("config must be an OpenTelemetryObserverConfig")
+        self.tracer = config.tracer_provider.get_tracer("sufficiency_engine")
+        meter = config.meter_provider.get_meter("sufficiency_engine")
         self.assessments = meter.create_counter(
             "sufficiency.assessments", description="Terminal assessment outcomes"
         )

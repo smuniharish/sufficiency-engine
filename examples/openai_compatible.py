@@ -19,6 +19,7 @@ from openai import AsyncOpenAI
 from sufficiency_engine import (
     AnswerSubmission,
     AssessmentRequest,
+    EngineDependencies,
     InteractionResponse,
     SufficiencyEngine,
 )
@@ -63,8 +64,10 @@ async def ask_in_console(payload):
 async def main(task: str) -> None:
     client = AsyncOpenAI(base_url=os.environ.get("OPENAI_BASE_URL"))
     engine = SufficiencyEngine(
-        model_call=make_model_call(client, os.environ["OPENAI_MODEL"]),
-        interrupt_call=ask_in_console,
+        EngineDependencies(
+            model_call=make_model_call(client, os.environ["OPENAI_MODEL"]),
+            interrupt_call=ask_in_console,
+        )
     )
     result = await engine.execute(AssessmentRequest(task=task))
     print("\nStatus:", result.status.value)

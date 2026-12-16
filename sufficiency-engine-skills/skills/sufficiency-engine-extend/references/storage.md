@@ -1,20 +1,23 @@
 # Storage promises
 
 Implement `PersistenceABC`'s async `acquire`, `renew`, `release`, `load`,
-revision-checked `save`, and revision-checked `delete`. Acquire an expiring
+revision-checked `save`, and revision-checked `delete`. Each accepts one
+typed request; `load` takes a `SessionScope`. Acquire an expiring
 exclusive claim atomically. Reject writes with expired/superseded fencing
 tokens or stale revisions, in the same transaction as the write. A process-local
 lock is not distributed atomicity.
 
 Keys include trusted application, tenant, and session scope. Return copy-isolated
-JSON-safe `StoredSession` values. Validate envelope/schema versions; do not
+immutable `StoredSession` values. Save `request.model_dump(mode="json")["state"]`
+as plain JSON. Validate envelope/schema versions; do not
 silently coerce an unknown version or use pickle. `load` absence is distinct
 from a storage failure. Make connection/statement deadlines finite.
 
 `SemanticArchiveABC` extends AGXAI's `XAIPlugin`, including `record`, `get`,
 `list_run`, and `delete_run`, which returns the number of artifacts deleted
 (`0` when none). Persist AGXAI semantic model payloads and their
-type. Upsert by application, tenant, run, artifact type, and stable artifact ID.
+type. Use AGXAI's `RecordLookup` for `get` and `ExecutionContext` for run
+operations. Upsert by application, tenant, run, artifact type, and stable artifact ID.
 Reads and deletion must use the same scope and be isolated from returned-object
 mutation. Retry the same stable IDs after ambiguous writes.
 Keep integrity manifests in protected session/checkpoint state, and keep the

@@ -27,7 +27,7 @@ from typing import TypedDict, cast
 from _live import live_model_call, live_settings, scripted_answerer
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
-from sufficiency_engine import AssessmentRequest, SufficiencyEngine
+from sufficiency_engine import AssessmentRequest, EngineDependencies, SufficiencyEngine
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -60,8 +60,10 @@ class Run(TypedDict):
 async def run_case(case: LiveCase, repeat: int, model_call: Callable[..., object]) -> Run:
     asked: list[str] = []
     engine = SufficiencyEngine(
-        model_call=model_call,
-        interrupt_call=scripted_answerer(case.answer, asked) if case.answer else None,
+        EngineDependencies(
+            model_call=model_call,
+            interrupt_call=scripted_answerer(case.answer, asked) if case.answer else None,
+        )
     )
     started = time.perf_counter()
     result = await engine.execute(AssessmentRequest(task=case.input))

@@ -16,8 +16,8 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from sufficiency_engine import AssessmentResult, SufficiencyEngine
-from sufficiency_engine.integrations.langgraph import build_assessment_graph
+from sufficiency_engine import AssessmentResult, EngineDependencies, SufficiencyEngine
+from sufficiency_engine.integrations.langgraph import AssessmentGraphConfig, build_assessment_graph
 
 
 class HostState(BaseModel):
@@ -95,8 +95,8 @@ async def main():
         response = await worker_model.ainvoke([{"role": "user", "content": message}])
         return str(response.content)
 
-    engine = SufficiencyEngine(model_call=model_call)
-    assessment = build_assessment_graph(engine)
+    engine = SufficiencyEngine(EngineDependencies(model_call=model_call))
+    assessment = build_assessment_graph(AssessmentGraphConfig(engine=engine))
     builder = StateGraph(HostState)
 
     def task_entry(state: HostState) -> dict[str, JsonValue]:

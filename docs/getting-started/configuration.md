@@ -1,27 +1,37 @@
 # Configuration
 
-Pass immutable policy and resource settings in `EngineConfig`. Invalid model
-values raise Pydantic `ValidationError`; invalid infrastructure dependencies
+Pass an `EngineDependencies` object to the engine. Its `EngineConfig` controls
+assessment behavior, and `Limits` bounds resources. Invalid object fields
+raise Pydantic `ValidationError`; engine configuration failures after validation
 raise `ConfigurationError`.
 
 ```python
-from sufficiency_engine import AGXAIAudit, EngineConfig, Limits, SufficiencyEngine
+from sufficiency_engine import (
+    AGXAIAudit,
+    AuditConfig,
+    EngineConfig,
+    EngineDependencies,
+    Limits,
+    SufficiencyEngine,
+)
 
 engine = SufficiencyEngine(
-    model_call=model_call,
-    interrupt_call=interrupt_call,
-    command_call=command_call,
-    config=EngineConfig(
-        max_iterations=5,
-        max_model_retries=2,
-        require_optional=False,
-        allow_assumptions=False,
-        limits=Limits(max_input_bytes=65_536),
-    ),
-    persistence=persistence,
-    audit=AGXAIAudit(store=store, archive=archive),
-    application_id="deployments",
-    tenant_id="acme",
+    EngineDependencies(
+        model_call=model_call,
+        interrupt_call=interrupt_call,
+        command_call=command_call,
+        config=EngineConfig(
+            max_iterations=5,
+            max_model_retries=2,
+            require_optional=False,
+            allow_assumptions=False,
+            limits=Limits(max_input_bytes=65_536),
+        ),
+        persistence=persistence,
+        audit=AGXAIAudit(AuditConfig(store=store, archive=archive)),
+        application_id="deployments",
+        tenant_id="acme",
+    )
 )
 ```
 
@@ -72,7 +82,7 @@ checkpoint; an embedded graph rejects it during response processing.
 | `interrupt_call` | `None` | Collects answers and assumption approvals; see [Clarification](../guide/concepts/clarification.md) |
 | `command_call` | `None` | Receives the terminal result once |
 | `persistence` | `InMemoryPersistence()` | Session storage; see [Persistence](../guide/concepts/persistence.md) |
-| `audit` | `AGXAIAudit()` | AGXAI provenance; see [Provenance](../guide/concepts/provenance.md) |
+| `audit` | `AGXAIAudit(AuditConfig())` | AGXAI provenance; see [Provenance](../guide/concepts/provenance.md) |
 | `embedding_model` | `None` | Optional semantic duplicate candidates; see [Semantic duplicates](../guide/how-to/semantic-duplicates.md) |
 | `telemetry_call` | `None` | Optional observer, such as [OpenTelemetry](../integrations/opentelemetry.md) |
 | `application_id`, `tenant_id` | `"application"`, `"default"` | The scope every session and audit record belongs to |

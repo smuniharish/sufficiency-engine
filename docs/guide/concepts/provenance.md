@@ -49,7 +49,7 @@ the run that the trusted manifest or pending intent does not list. That
 detects records left behind by a rollback or a replaced state.
 
 Pass a host-held secret of at least 32 bytes as
-`SufficiencyEngine(integrity_key=...)` for durable persistence. Keep it outside
+`EngineDependencies(integrity_key=..., model_call=...)` for durable persistence. Keep it outside
 the session, checkpoint, and AGXAI stores, and keep it stable. Saved state
 records a non-secret identifier of the key that sealed it and a versioned
 `hmac-sha256-v1` seal. State sealed under an unknown key, or under no key once a
@@ -65,10 +65,14 @@ new sessions use the new key. Remove the old key once its sessions have
 finished or been deleted:
 
 ```python
+from sufficiency_engine import EngineDependencies
+
 engine = SufficiencyEngine(
-    model_call=model_call,
-    integrity_key=secrets_manager.get("sufficiency-engine/current"),
-    previous_integrity_keys=(secrets_manager.get("sufficiency-engine/previous"),),
+    EngineDependencies(
+        model_call=model_call,
+        integrity_key=secrets_manager.get("sufficiency-engine/current"),
+        previous_integrity_keys=(secrets_manager.get("sufficiency-engine/previous"),),
+    )
 )
 ```
 
@@ -84,10 +88,10 @@ write that lands anyway is detected as a mismatch and fails closed. The stores
 have no shared transaction, so a privileged writer can still change records
 between verification and use. Protect and serialize access to all three stores.
 
-For direct `AGXAIAudit.verify` calls, create `AuditManifest.from_intent(intent,
-previous=previous_manifest)` from the trusted prepared intent and persist it
-before delivery. Verification without the expected manifest fails; never derive
-the expected manifest from the records being verified.
+For direct audit use, build the expected manifest with
+`previous_manifest.extend(intent)` (starting with `AuditManifest()` for a new
+run). Persist it before delivery, and pass it in `VerifyAuditRequest`.
+Never derive the expected manifest from the records being verified.
 
 ![Provenance delivery through the audit outbox](../../assets/diagrams/provenance-flow.png){ .diagram }
 
@@ -109,15 +113,17 @@ exactly-once guarantee.
 
 ## Storage
 
-`AGXAIAudit()` defaults to AGXAI's `InMemoryProvenanceStore` and an
+`AGXAIAudit(AuditConfig())` defaults to AGXAI's `InMemoryProvenanceStore` and an
 `InMemorySemanticArchive`. Neither survives a restart. For production,
 configure both:
 
 ```python
+from sufficiency_engine import AuditConfig
+from sufficiency_engine import EngineDependencies
 from sufficiency_engine import AGXAIAudit, SufficiencyEngine
 
-audit = AGXAIAudit(store=durable_store, archive=durable_archive)
-engine = SufficiencyEngine(model_call=model_call, audit=audit)
+audit = AGXAIAudit(AuditConfig(store=durable_store, archive=durable_archive))
+engine = SufficiencyEngine(EngineDependencies(model_call=model_call, audit=audit))
 ```
 
 1. A durable AGXAI `ProvenanceStore` keeps executions, canonical events, and
@@ -149,7 +155,7 @@ not show which source supports it.
 
 AGXAI owns lineage and explainability. Query its store and semantic archive to
 inspect relationships, or attach an AGXAI observability provider with
-`AGXAIAudit(observer=...)` to emit its events next to your traces. Traces are
+`AGXAIAudit(AuditConfig(observer=...))` to emit its events next to your traces. Traces are
 useful for correlation, but they are not an audit store.
 
 AGXAI 2.0's runtime-owned `record_*` methods generate their own IDs. To replay

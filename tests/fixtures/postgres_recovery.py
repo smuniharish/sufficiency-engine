@@ -27,8 +27,16 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.types import Command
 from psycopg_pool import AsyncConnectionPool
 
-from sufficiency_engine import AGXAIAudit, AssessmentResult, SufficiencyEngine
-from sufficiency_engine.integrations.langgraph import build_assessment_graph
+from sufficiency_engine import (
+    AGXAIAudit,
+    AssessmentResult,
+    AuditConfig,
+    CommitAuditRequest,
+    EngineDependencies,
+    PrepareAuditRequest,
+    SufficiencyEngine,
+)
+from sufficiency_engine.integrations.langgraph import AssessmentGraphConfig, build_assessment_graph
 from sufficiency_engine.provenance import SemanticArchiveABC
 
 _MODELS = {
@@ -77,7 +85,8 @@ class PostgresArchive(SemanticArchiveABC):
                 ),
             )
 
-    async def get(self, artifact_id, *, context):
+    async def get(self, request: RecordLookup):
+        artifact_id, context = request.entity_id, request.context
         async with self.pool.connection() as conn:
             rows = await (
                 await conn.execute(
@@ -93,7 +102,7 @@ class PostgresArchive(SemanticArchiveABC):
             raise LookupError("ambiguous artifact")
         return None if not rows else _MODELS[rows[0][0]].model_validate(rows[0][1])
 
-    async def list_run(self, *, context):
+    async def list_run(self, context):
         async with self.pool.connection() as conn:
             rows = await (
                 await conn.execute(
@@ -159,16 +168,20 @@ async def main(args):
         return await model.ainvoke(messages)
 
     engine = SufficiencyEngine(
-        model_call=model_call,
-        audit=AGXAIAudit(store=store, archive=archive),
-        application_id="sufficiency-test",
-        tenant_id="tenant-a",
-        integrity_key=bytes.fromhex(os.environ["SUFFICIENCY_TEST_INTEGRITY_KEY"]),
+        EngineDependencies(
+            model_call=model_call,
+            audit=AGXAIAudit(AuditConfig(store=store, archive=archive)),
+            application_id="sufficiency-test",
+            tenant_id="tenant-a",
+            integrity_key=bytes.fromhex(os.environ["SUFFICIENCY_TEST_INTEGRITY_KEY"]),
+        )
     )
     try:
         async with AsyncPostgresSaver.from_conn_string(dsn) as checkpointer:
             await checkpointer.setup()
-            graph = build_assessment_graph(engine, checkpointer=checkpointer)
+            graph = build_assessment_graph(
+                AssessmentGraphConfig(engine=engine, checkpointer=checkpointer)
+            )
             config = {"configurable": {"thread_id": "sufficiency-postgres-recovery"}}
             if args.phase == "prepare":
                 result = await graph.ainvoke({"task": "Deploy", "session_id": "recovery"}, config)
@@ -215,14 +228,16 @@ async def main(args):
                 )
                 artifacts = await archive.list_run(context=context)
                 pending = engine.audit.prepare(
-                    scope=state.scope,
-                    run_id=state.run_id,
-                    assessment_id=state.assessment_id,
-                    started_at=state.started_at,
-                    step=99,
-                    action="sufficient",
-                    requirements=readiness.requirements,
-                    terminal=True,
+                    PrepareAuditRequest(
+                        scope=state.scope,
+                        run_id=state.run_id,
+                        assessment_id=state.assessment_id,
+                        started_at=state.started_at,
+                        step=99,
+                        action="sufficient",
+                        requirements=readiness.requirements,
+                        terminal=True,
+                    )
                 )
                 query = StoreFilter(
                     application_id=context.application_id,
@@ -230,10 +245,10 @@ async def main(args):
                     run_id=context.run_id,
                     limit=1000,
                 )
-                await engine.audit.commit(pending, scope=state.scope)
+                await engine.audit.commit(CommitAuditRequest(intent=pending, scope=state.scope))
                 first_artifacts = await archive.list_run(context=context)
                 first_records = [item async for item in store.query(query)]
-                await engine.audit.commit(pending, scope=state.scope)
+                await engine.audit.commit(CommitAuditRequest(intent=pending, scope=state.scope))
                 second_artifacts = await archive.list_run(context=context)
                 second_records = [item async for item in store.query(query)]
                 assert {item.id for item in first_artifacts} == {

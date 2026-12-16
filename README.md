@@ -83,9 +83,10 @@ Or with [uv](https://docs.astral.sh/uv/): `uv add "sufficiency-engine>=2,<3"`. T
 depends only on AGXAI, Pydantic, and RapidFuzz; it does not install a model
 provider.
 
-This README and the hosted `stable` documentation describe 2.x, which changes
-the 1.x API and stored session format; see
-[Compatibility](https://sufficiency-engine.readthedocs.io/en/stable/project/compatibility/).
+The examples below use the typed configuration and requests in the development
+checkout. For the API shipped on PyPI, use the hosted
+[`stable` documentation](https://sufficiency-engine.readthedocs.io/en/stable/).
+See [Compatibility](docs/project/compatibility.md) for migration instructions.
 The 1.0.2 documentation is hosted as
 [`v1.0.2`](https://sufficiency-engine.readthedocs.io/en/v1.0.2/).
 
@@ -113,6 +114,7 @@ import json
 from sufficiency_engine import (
     AnswerSubmission,
     AssessmentRequest,
+    EngineDependencies,
     InteractionResponse,
     SufficiencyEngine,
 )
@@ -153,7 +155,7 @@ async def ask_user(payload):
 
 
 async def main():
-    engine = SufficiencyEngine(model_call=model_call, interrupt_call=ask_user)
+    engine = SufficiencyEngine(EngineDependencies(model_call=model_call, interrupt_call=ask_user))
     result = await engine.execute(AssessmentRequest(task="Deploy the billing service."))
     print("Status:", result.status.value)
     print("Sufficient:", result.sufficient)
@@ -187,9 +189,9 @@ Add readiness as the entry node of your graph. Questions become LangGraph
 interrupts, and answers resume from the checkpoint:
 
 ```python
-from sufficiency_engine.integrations.langgraph import build_assessment_graph
+from sufficiency_engine.integrations.langgraph import AssessmentGraphConfig, build_assessment_graph
 
-builder.add_node("readiness", build_assessment_graph(engine))
+builder.add_node("readiness", build_assessment_graph(AssessmentGraphConfig(engine=engine)))
 ```
 
 See the [LangGraph integration](https://sufficiency-engine.readthedocs.io/en/stable/integrations/langgraph/).

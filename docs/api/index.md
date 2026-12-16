@@ -7,11 +7,11 @@ own modules. Each entry below shows the module where the class is defined.
 
 | Page | Contents |
 | --- | --- |
-| [Engine](engine.md) | `SufficiencyEngine`, `AssessmentRequest`, `EngineConfig`, `Limits` |
+| [Engine](engine.md) | `SufficiencyEngine`, `EngineDependencies`, `AssessmentRequest`, deletion requests, `EngineConfig`, `Limits`, and deterministic policy |
 | [Models](models.md) | Assessment results, requirements, clarification payloads, answers, assumptions, and enumerations |
-| [Storage](storage.md) | `PersistenceABC`, `InMemoryPersistence`, `SessionScope`, `SessionClaim`, `StoredSession` |
-| [Provenance and embeddings](provenance.md) | `AGXAIAudit`, `SemanticArchiveABC`, `InMemorySemanticArchive`, `EmbeddingModelABC` |
-| [Integrations](integrations.md) | Optional `build_assessment_graph`, `AssessmentGraphState`, `OpenTelemetryObserver`, and the `Observation` record |
+| [Storage](storage.md) | Persistence adapters, typed storage requests, scopes, claims, and snapshots |
+| [Provenance and embeddings](provenance.md) | `AGXAIAudit`, audit configuration and requests, semantic archives, and `EmbeddingModelABC` |
+| [Integrations](integrations.md) | Optional `build_assessment_graph`, `OpenTelemetryObserver`, their configurations, and their data models |
 | [Errors](errors.md) | `SufficiencyError` and its subclasses, each with a stable `code` |
 
 ## Stability

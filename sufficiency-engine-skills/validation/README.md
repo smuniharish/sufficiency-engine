@@ -109,7 +109,7 @@ Findings:
 - With the extension skill, the first task #3 run ran `check_extensions.py`,
   which does not cover embeddings, and its tests imported a private module.
   The workflow now says what the checker covers and to test embeddings through
-  the public `SufficiencyEngine(embedding_model=...)`. The revised run did
+  the public engine API with an injected embedding model. The revised run did
   exactly that and imported no private module.
 - In task #3 of `sufficiency-engine`, both variants kept the unresolved region
   blocking, kept `AGXAIAudit` mandatory, and resumed the same session to replay

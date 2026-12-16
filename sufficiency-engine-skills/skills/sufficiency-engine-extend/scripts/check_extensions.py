@@ -12,9 +12,23 @@ from importlib import import_module
 from pathlib import Path
 from uuid import uuid4
 
+from agxai import RecordLookup
 from pydantic import JsonValue
 
-from sufficiency_engine import AGXAIAudit, PersistenceABC, SemanticArchiveABC, SessionScope
+from sufficiency_engine import (
+    AcquireSessionRequest,
+    AGXAIAudit,
+    AuditConfig,
+    CommitAuditRequest,
+    DeleteStoredSessionRequest,
+    PersistenceABC,
+    PrepareAuditRequest,
+    ReleaseSessionRequest,
+    RenewSessionRequest,
+    SaveSessionRequest,
+    SemanticArchiveABC,
+    SessionScope,
+)
 from sufficiency_engine.exceptions import SessionConflictError
 
 DESCRIPTIONS = {
@@ -53,92 +67,140 @@ def construct(spec: str) -> object:
 
 
 async def check_persistence(store: PersistenceABC, scope: SessionScope) -> list[str]:
-    claim = await store.acquire(scope, uuid4(), 60)
+    claim = await store.acquire(AcquireSessionRequest(scope=scope, owner=uuid4(), lease_seconds=60))
     checks = []
     try:
         original: dict[str, JsonValue] = {"value": "original"}
-        saved = await store.save(scope, original, expected_revision=None, claim=claim)
+        saved = await store.save(
+            SaveSessionRequest(scope=scope, state=original, expected_revision=None, claim=claim)
+        )
         original["value"] = "mutated"
         loaded = await store.load(scope)
         require(loaded is not None and loaded.state == {"value": "original"}, "save isolation")
         if loaded is None:
             raise AssertionError("saved state is missing")
-        loaded.state["value"] = "mutated"
+        loaded.model_dump(mode="json")["state"]["value"] = "mutated"
         fresh = await store.load(scope)
         require(fresh is not None and fresh.state == {"value": "original"}, "load isolation")
         for field in ("application_id", "tenant_id", "session_id"):
             other = scope.model_copy(update={field: "other"})
             require(await store.load(other) is None, "scope isolation")
         checks.append("copy_and_tenant_isolation")
-        await conflict(store.acquire(scope, uuid4(), 60))
-        await conflict(store.save(scope, {}, expected_revision=None, claim=claim))
+        await conflict(
+            store.acquire(AcquireSessionRequest(scope=scope, owner=uuid4(), lease_seconds=60))
+        )
+        await conflict(
+            store.save(
+                SaveSessionRequest(scope=scope, state={}, expected_revision=None, claim=claim)
+            )
+        )
         checks.append("exclusive_claim_and_revision")
         first = claim
-        await store.release(scope, claim)
-        claim = await store.acquire(scope, uuid4(), 60)
+        await store.release(ReleaseSessionRequest(scope=scope, claim=claim))
+        claim = await store.acquire(
+            AcquireSessionRequest(scope=scope, owner=uuid4(), lease_seconds=60)
+        )
         require(claim.fence > first.fence, "fencing monotonicity")
-        await conflict(store.save(scope, {}, expected_revision=saved.revision, claim=first))
-        await store.renew(scope, claim, 60)
+        await conflict(
+            store.save(
+                SaveSessionRequest(
+                    scope=scope, state={}, expected_revision=saved.revision, claim=first
+                )
+            )
+        )
+        await store.renew(RenewSessionRequest(scope=scope, claim=claim, lease_seconds=60))
         updated = await store.save(
-            scope, {"ok": True}, expected_revision=saved.revision, claim=claim
+            SaveSessionRequest(
+                scope=scope, state={"ok": True}, expected_revision=saved.revision, claim=claim
+            )
         )
         require(updated.revision > saved.revision, "revision monotonicity")
-        await conflict(store.delete(scope, expected_revision=saved.revision, claim=claim))
+        await conflict(
+            store.delete(
+                DeleteStoredSessionRequest(
+                    scope=scope, expected_revision=saved.revision, claim=claim
+                )
+            )
+        )
         checks.append("stale_fence_and_revision_rejected")
-        await store.delete(scope, expected_revision=updated.revision, claim=claim)
+        await store.delete(
+            DeleteStoredSessionRequest(scope=scope, expected_revision=updated.revision, claim=claim)
+        )
         require(await store.load(scope) is None, "session deletion")
-        await store.release(scope, claim)
-        expired = await store.acquire(scope, uuid4(), 0.1)
+        await store.release(ReleaseSessionRequest(scope=scope, claim=claim))
+        expired = await store.acquire(
+            AcquireSessionRequest(scope=scope, owner=uuid4(), lease_seconds=0.1)
+        )
         claim = expired
         await asyncio.sleep(0.2)
-        await conflict(store.renew(scope, expired, 60))
-        claim = await store.acquire(scope, uuid4(), 60)
+        await conflict(
+            store.renew(RenewSessionRequest(scope=scope, claim=expired, lease_seconds=60))
+        )
+        claim = await store.acquire(
+            AcquireSessionRequest(scope=scope, owner=uuid4(), lease_seconds=60)
+        )
         require(claim.fence > expired.fence, "expired writer fencing")
-        await conflict(store.save(scope, {}, expected_revision=None, claim=expired))
+        await conflict(
+            store.save(
+                SaveSessionRequest(scope=scope, state={}, expected_revision=None, claim=expired)
+            )
+        )
         checks.append("expiry_recovery_and_deletion")
     finally:
-        await store.release(scope, claim)
-        cleanup = await store.acquire(scope, uuid4(), 60)
+        await store.release(ReleaseSessionRequest(scope=scope, claim=claim))
+        cleanup = await store.acquire(
+            AcquireSessionRequest(scope=scope, owner=uuid4(), lease_seconds=60)
+        )
         try:
             remaining = await store.load(scope)
             if remaining is not None:
-                await store.delete(scope, expected_revision=remaining.revision, claim=cleanup)
+                await store.delete(
+                    DeleteStoredSessionRequest(
+                        scope=scope, expected_revision=remaining.revision, claim=cleanup
+                    )
+                )
         finally:
-            await store.release(scope, cleanup)
+            await store.release(ReleaseSessionRequest(scope=scope, claim=cleanup))
     return checks
 
 
 async def check_archive(archive: SemanticArchiveABC, scope: SessionScope) -> list[str]:
-    audit = AGXAIAudit(archive=archive)
+    audit = AGXAIAudit(AuditConfig(archive=archive))
     intent = audit.prepare(
-        scope=scope,
-        run_id=uuid4(),
-        assessment_id=uuid4(),
-        started_at=datetime.now(UTC),
-        step=0,
-        action="insufficient",
-        requirements=(),
-        terminal=True,
+        PrepareAuditRequest(
+            scope=scope,
+            run_id=uuid4(),
+            assessment_id=uuid4(),
+            started_at=datetime.now(UTC),
+            step=0,
+            action="insufficient",
+            requirements=(),
+            terminal=True,
+        )
     )
     context = intent.execution.context
     try:
-        await audit.commit(intent, scope=scope)
+        await audit.commit(CommitAuditRequest(intent=intent, scope=scope))
         before = await archive.list_run(context=context)
-        await audit.commit(intent, scope=scope)
+        await audit.commit(CommitAuditRequest(intent=intent, scope=scope))
         after = await archive.list_run(context=context)
         require({item.id for item in before} == {item.id for item in after}, "idempotent replay")
         require(
             len(after) == len(intent.evidence) + len(intent.requirement_decisions) + 1,
             "semantic artifact retention",
         )
-        evidence = await archive.get(intent.evidence[0].id, context=context)
+        evidence = await archive.get(
+            RecordLookup(entity_id=str(intent.evidence[0].id), context=context)
+        )
         require(evidence is not None, "artifact lookup")
         if evidence is None:
             raise AssertionError("evidence was not retained")
         setter = getattr(evidence.metadata, "__setitem__", None)
         if setter is not None:
             setter("mutated", True)
-        again = await archive.get(intent.evidence[0].id, context=context)
+        again = await archive.get(
+            RecordLookup(entity_id=str(intent.evidence[0].id), context=context)
+        )
         require(again is not None and "mutated" not in again.metadata, "archive copy isolation")
         for field, value in (
             ("application_id", "other"),
@@ -147,7 +209,11 @@ async def check_archive(archive: SemanticArchiveABC, scope: SessionScope) -> lis
         ):
             other = context.model_copy(update={field: value})
             require(not await archive.list_run(context=other), "archive scope isolation")
-            require(await archive.get(intent.decision.id, context=other) is None, "scoped lookup")
+            require(
+                await archive.get(RecordLookup(entity_id=str(intent.decision.id), context=other))
+                is None,
+                "scoped lookup",
+            )
         await audit.delete_run(context)
         await audit.delete_run(context)
         require(not await archive.list_run(context=context), "idempotent archive deletion")

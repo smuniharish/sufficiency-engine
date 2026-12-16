@@ -75,10 +75,14 @@ and tenant scope for your retention policy. After the preview has completed,
 delete its audit records using the same scope and audit backend:
 
 ```python
+from sufficiency_engine import DeletePreviewAuditRequest
+
 assert result.preview_run_id is not None
 await engine.delete_preview_audit(
-    session_id=result.session_id,
-    run_id=result.preview_run_id,
+    DeletePreviewAuditRequest(
+        session_id=result.session_id,
+        run_id=result.preview_run_id,
+    )
 )
 ```
 
@@ -90,10 +94,11 @@ backend operation may still complete later; coordinate with the backend and
 reconcile after in-flight writes have settled.
 
 `delete_session()` cannot find preview runs, including previews that share a
-session ID with a saved assessment. Delete each preview run separately. AGXAI
-deletes by application, tenant, and run ID, not by session ID or run type:
-authenticate and authorize the supplied run ID, and never pass a saved
-assessment's run ID to preview cleanup.
+session ID with a saved assessment. Delete each preview run separately.
+The cleanup request only accepts preview-style UUIDv4 run IDs. Before deletion
+the engine verifies that surviving provenance and archive records match the full
+preview context, including the session. These checks do not replace host
+authorization of the application, tenant, session, and run.
 
 If a preview is cancelled or the process stops before returning a result, its
 cleanup ID is not returned, although an audit write may have occurred. Use

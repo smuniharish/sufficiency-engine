@@ -68,9 +68,10 @@ Do not pass `resume=True` or `response`, or promise that preview question IDs ca
 accept later answers. Start a separate assessment for interaction. A failed
 preview audit has no saved intent to resume.
 Preserve each returned preview's `session_id` and `preview_run_id` even on
-audit failure, and use `await engine.delete_preview_audit(session_id=...,
-run_id=...)` for retention. Retry partial deletion failures. Authorize the run
-ID: deletion scopes by application, tenant, and run, not session or run type.
+audit failure, and use `await engine.delete_preview_audit(DeletePreviewAuditRequest(
+session_id=..., run_id=...))` for retention. Retry partial deletion failures.
+Authorize the run ID; UUIDv4 validation and the surviving records' context
+check do not replace host authorization.
 `delete_session` does not delete preview runs. Configure backend retention for
 previews interrupted before returning their cleanup IDs.
 

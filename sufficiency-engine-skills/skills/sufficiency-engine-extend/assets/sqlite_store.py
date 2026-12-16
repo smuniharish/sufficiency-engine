@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import sqlite3
 import tempfile
 import time
@@ -23,7 +22,6 @@ from collections.abc import Callable, Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import Any
-from uuid import UUID
 
 from agxai import (
     AttributionResult,
@@ -32,12 +30,21 @@ from agxai import (
     ExecutionContext,
     Explanation,
     PolicyDecision,
+    RecordLookup,
     SemanticArtifact,
 )
 from agxai.core.models import MemoryReference
-from pydantic import JsonValue
 
-from sufficiency_engine import PersistenceABC, SemanticArchiveABC, SessionScope
+from sufficiency_engine import (
+    AcquireSessionRequest,
+    DeleteStoredSessionRequest,
+    PersistenceABC,
+    ReleaseSessionRequest,
+    RenewSessionRequest,
+    SaveSessionRequest,
+    SemanticArchiveABC,
+    SessionScope,
+)
 from sufficiency_engine.exceptions import SerializationError, SessionConflictError
 from sufficiency_engine.persistence import SessionClaim, StoredSession
 
@@ -115,11 +122,6 @@ def _key(scope: SessionScope) -> tuple[str, str, str]:
     return scope.application_id, scope.tenant_id, scope.session_id
 
 
-def _check_lease(lease_seconds: float) -> None:
-    if not math.isfinite(lease_seconds) or lease_seconds <= 0:
-        raise ValueError("lease_seconds must be positive")
-
-
 def _require_claim(
     connection: sqlite3.Connection, scope: SessionScope, claim: SessionClaim
 ) -> None:
@@ -147,8 +149,8 @@ class SQLitePersistence(PersistenceABC):
     def __init__(self, path: str | Path) -> None:
         self._database = _Database(path)
 
-    async def acquire(self, scope: SessionScope, owner: UUID, lease_seconds: float) -> SessionClaim:
-        _check_lease(lease_seconds)
+    async def acquire(self, request: AcquireSessionRequest) -> SessionClaim:
+        scope, owner, lease_seconds = request.scope, request.owner, request.lease_seconds
 
         def operation(connection: sqlite3.Connection) -> SessionClaim:
             row = connection.execute(
@@ -172,8 +174,8 @@ class SQLitePersistence(PersistenceABC):
 
         return await self._database.transaction(operation)
 
-    async def renew(self, scope: SessionScope, claim: SessionClaim, lease_seconds: float) -> None:
-        _check_lease(lease_seconds)
+    async def renew(self, request: RenewSessionRequest) -> None:
+        scope, claim, lease_seconds = request.scope, request.claim, request.lease_seconds
 
         def operation(connection: sqlite3.Connection) -> None:
             _require_claim(connection, scope, claim)
@@ -185,7 +187,9 @@ class SQLitePersistence(PersistenceABC):
 
         await self._database.transaction(operation)
 
-    async def release(self, scope: SessionScope, claim: SessionClaim) -> None:
+    async def release(self, request: ReleaseSessionRequest) -> None:
+        scope, claim = request.scope, request.claim
+
         def operation(connection: sqlite3.Connection) -> None:
             connection.execute(
                 "UPDATE sufficiency_claims SET owner = NULL, expires_at = 0 "
@@ -214,25 +218,14 @@ class SQLitePersistence(PersistenceABC):
         except ValueError as exc:
             raise SerializationError("stored session is invalid or has an unknown version") from exc
 
-    async def save(
-        self,
-        scope: SessionScope,
-        state: dict[str, JsonValue],
-        *,
-        expected_revision: int | None,
-        claim: SessionClaim,
-    ) -> StoredSession:
-        try:
-            text = json.dumps(state, allow_nan=False, ensure_ascii=False)
-            if not isinstance(state, dict) or json.loads(text) != state:
-                raise ValueError("state must be a JSON object")
-        except (TypeError, ValueError) as exc:
-            raise SerializationError("session state is not JSON serializable") from exc
+    async def save(self, request: SaveSessionRequest) -> StoredSession:
+        scope, claim = request.scope, request.claim
+        text = json.dumps(request.model_dump(mode="json")["state"], ensure_ascii=False)
 
         def operation(connection: sqlite3.Connection) -> int:
             _require_claim(connection, scope, claim)
             current = _revision(connection, scope)
-            if current != expected_revision:
+            if current != request.expected_revision:
                 raise SessionConflictError("session revision changed")
             revision = (current or 0) + 1
             connection.execute(
@@ -246,14 +239,14 @@ class SQLitePersistence(PersistenceABC):
             return revision
 
         revision = await self._database.transaction(operation)
-        return StoredSession(revision=revision, state=json.loads(text))
+        return StoredSession(revision=revision, state=request.state)
 
-    async def delete(
-        self, scope: SessionScope, *, expected_revision: int, claim: SessionClaim
-    ) -> None:
+    async def delete(self, request: DeleteStoredSessionRequest) -> None:
+        scope, claim = request.scope, request.claim
+
         def operation(connection: sqlite3.Connection) -> None:
             _require_claim(connection, scope, claim)
-            if _revision(connection, scope) != expected_revision:
+            if _revision(connection, scope) != request.expected_revision:
                 raise SessionConflictError("session revision changed")
             connection.execute(
                 "DELETE FROM sufficiency_sessions "
@@ -300,13 +293,13 @@ class SQLiteSemanticArchive(SemanticArchiveABC):
 
         await self._database.transaction(operation)
 
-    async def get(self, artifact_id: UUID, *, context: ExecutionContext) -> SemanticArtifact | None:
+    async def get(self, request: RecordLookup) -> SemanticArtifact | None:
         def operation(connection: sqlite3.Connection) -> list[tuple[str, str]]:
             return connection.execute(
                 "SELECT artifact_type, payload FROM sufficiency_artifacts "
                 "WHERE application_id = ? AND tenant_id = ? AND run_id = ? AND artifact_id = ? "
                 "LIMIT 2",
-                (*_run_key(context), str(artifact_id)),
+                (*_run_key(request.context), request.entity_id),
             ).fetchall()
 
         rows = await self._database.transaction(operation)
@@ -314,7 +307,7 @@ class SQLiteSemanticArchive(SemanticArchiveABC):
             raise LookupError("artifact ID is ambiguous in this run")
         return None if not rows else _artifact(*rows[0])
 
-    async def list_run(self, *, context: ExecutionContext) -> Sequence[SemanticArtifact]:
+    async def list_run(self, context: ExecutionContext) -> Sequence[SemanticArtifact]:
         def operation(connection: sqlite3.Connection) -> list[tuple[str, str]]:
             return connection.execute(
                 "SELECT artifact_type, payload FROM sufficiency_artifacts "

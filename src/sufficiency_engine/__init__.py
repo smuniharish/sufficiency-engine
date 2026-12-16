@@ -2,7 +2,7 @@
 
 from .config import EngineConfig, Limits
 from .embedding import EmbeddingModelABC
-from .engine import SufficiencyEngine
+from .engine import EngineDependencies, SufficiencyEngine
 from .models import (
     Answer,
     AnswerConstraints,
@@ -14,17 +14,38 @@ from .models import (
     Assumption,
     ClarificationPayload,
     ClarificationQuestion,
+    DeletePreviewAuditRequest,
+    DeleteSessionRequest,
     InteractionResponse,
     Requirement,
     RequirementClassification,
     RequirementLifecycle,
     RequirementStatus,
 )
-from .persistence import InMemoryPersistence, PersistenceABC, SessionScope
-from .provenance import AGXAIAudit, AuditManifest, InMemorySemanticArchive, SemanticArchiveABC
+from .persistence import (
+    AcquireSessionRequest,
+    DeleteStoredSessionRequest,
+    InMemoryPersistence,
+    PersistenceABC,
+    ReleaseSessionRequest,
+    RenewSessionRequest,
+    SaveSessionRequest,
+    SessionScope,
+)
+from .provenance import (
+    AGXAIAudit,
+    AuditConfig,
+    AuditManifest,
+    CommitAuditRequest,
+    InMemorySemanticArchive,
+    PrepareAuditRequest,
+    SemanticArchiveABC,
+    VerifyAuditRequest,
+)
 
 __all__ = [
     "AGXAIAudit",
+    "AcquireSessionRequest",
     "Answer",
     "AnswerConstraints",
     "AnswerSubmission",
@@ -33,21 +54,32 @@ __all__ = [
     "AssessmentResult",
     "AssessmentStatus",
     "Assumption",
+    "AuditConfig",
     "AuditManifest",
     "ClarificationPayload",
     "ClarificationQuestion",
+    "CommitAuditRequest",
+    "DeletePreviewAuditRequest",
+    "DeleteSessionRequest",
+    "DeleteStoredSessionRequest",
     "EmbeddingModelABC",
     "EngineConfig",
+    "EngineDependencies",
     "InMemoryPersistence",
     "InMemorySemanticArchive",
     "InteractionResponse",
     "Limits",
     "PersistenceABC",
+    "PrepareAuditRequest",
+    "ReleaseSessionRequest",
+    "RenewSessionRequest",
     "Requirement",
     "RequirementClassification",
     "RequirementLifecycle",
     "RequirementStatus",
+    "SaveSessionRequest",
     "SemanticArchiveABC",
     "SessionScope",
     "SufficiencyEngine",
+    "VerifyAuditRequest",
 ]

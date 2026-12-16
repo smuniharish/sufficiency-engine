@@ -11,17 +11,24 @@ pip install "sufficiency-engine[observability]>=2,<3"
 ## Configure
 
 ```python
+from sufficiency_engine import AuditConfig
+from sufficiency_engine import EngineDependencies
 from sufficiency_engine import AGXAIAudit, SufficiencyEngine
+from sufficiency_engine.integrations.opentelemetry import OpenTelemetryObserverConfig
 from sufficiency_engine.integrations.opentelemetry import OpenTelemetryObserver
 
 observer = OpenTelemetryObserver(
-    tracer_provider=tracer_provider,
-    meter_provider=meter_provider,
+    OpenTelemetryObserverConfig(
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+    )
 )
 engine = SufficiencyEngine(
-    model_call=model_call,
-    telemetry_call=observer.observe,
-    audit=AGXAIAudit(observer=agxai_observability),
+    EngineDependencies(
+        model_call=model_call,
+        telemetry_call=observer.observe,
+        audit=AGXAIAudit(AuditConfig(observer=agxai_observability)),
+    )
 )
 ```
 

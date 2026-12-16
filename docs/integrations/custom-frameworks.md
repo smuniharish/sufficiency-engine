@@ -11,6 +11,7 @@ provide `interrupt_call`. It receives a `ClarificationPayload` and returns an
 `InteractionResponse` or an equivalent mapping:
 
 ```python
+from sufficiency_engine import EngineDependencies
 from sufficiency_engine import (
     AnswerSubmission,
     AssessmentRequest,
@@ -32,7 +33,7 @@ async def ask_user(payload):
     return InteractionResponse(answers=tuple(answers))
 
 
-engine = SufficiencyEngine(model_call=model_call, interrupt_call=ask_user)
+engine = SufficiencyEngine(EngineDependencies(model_call=model_call, interrupt_call=ask_user))
 result = await engine.execute(AssessmentRequest(task=task))
 if result.sufficient:
     await run_task(task, result)

@@ -8,8 +8,6 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Annotated, Literal
 
 from pydantic import (
-    BaseModel,
-    ConfigDict,
     Field,
     JsonValue,
     StrictBool,
@@ -18,6 +16,7 @@ from pydantic import (
 
 from ._callbacks import invoke, is_async_callback
 from ._clarification import validate_response_size
+from ._json import FrozenJson, FrozenModel
 from .config import EngineConfig
 from .exceptions import CallbackError, ModelInvocationError, ModelResponseError, TransientModelError
 from .models import (
@@ -29,21 +28,17 @@ from .models import (
 )
 
 
-class ProposedAssumption(BaseModel):
+class ProposedAssumption(FrozenModel):
     """Untrusted model proposal; approval and safety policy are separate."""
 
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-
     description: Annotated[str, Field(min_length=1, max_length=2_048)]
-    value: JsonValue
+    value: FrozenJson
     risk: RiskLevel
     reversible: StrictBool
 
 
-class RequirementProposal(BaseModel):
+class RequirementProposal(FrozenModel):
     """A model proposal, never a final policy decision."""
-
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     key: Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.-]+$")]
     description: Annotated[str, Field(min_length=1, max_length=2_048)]
@@ -78,10 +73,8 @@ class RequirementProposal(BaseModel):
         return self
 
 
-class LineageProposal(BaseModel):
+class LineageProposal(FrozenModel):
     """A model-suggested relationship validated against existing requirements."""
-
-    model_config = ConfigDict(extra="forbid")
 
     operation: Literal["split", "merge", "supersede", "retire"]
     parent_keys: tuple[str, ...] = Field(min_length=1)
@@ -108,10 +101,8 @@ class LineageProposal(BaseModel):
         return self
 
 
-class DiscoveryResponse(BaseModel):
+class DiscoveryResponse(FrozenModel):
     """The bounded structured response expected from the model."""
-
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     requirements: tuple[RequirementProposal, ...]
     lineage: tuple[LineageProposal, ...] = ()

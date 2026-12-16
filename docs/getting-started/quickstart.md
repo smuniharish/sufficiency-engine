@@ -79,9 +79,10 @@ requirements. Without an `interrupt_call`, a task that needs a question ends as
 ## 3. Assess the task
 
 ```python
+from sufficiency_engine import EngineDependencies
 from sufficiency_engine import AssessmentRequest, SufficiencyEngine
 
-engine = SufficiencyEngine(model_call=model_call, interrupt_call=ask_user)
+engine = SufficiencyEngine(EngineDependencies(model_call=model_call, interrupt_call=ask_user))
 result = await engine.execute(AssessmentRequest(task="Deploy the billing service."))
 ```
 

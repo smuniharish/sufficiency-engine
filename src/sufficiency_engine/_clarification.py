@@ -12,22 +12,18 @@ from uuid import UUID, uuid5
 from pydantic import BaseModel, JsonValue
 from rapidfuzz.fuzz import ratio
 
+from ._json import MAX_JSON_DEPTH, thaw_json
 from .embedding import EmbeddingModelABC
 from .exceptions import ClarificationError, ModelResponseError
 from .models import AnswerConstraints, AnswerType, ClarificationQuestion, Diagnostic
-
-# Bounds container nesting so later recursive validation and encoding cannot overflow.
-_MAX_JSON_DEPTH = 64
 
 
 def _response_members(
     items: Iterable[tuple[object, object]], *, model_response: bool
 ) -> Iterator[object]:
     for key, item in items:
-        if isinstance(key, (str, UUID)):
+        if isinstance(key, str) or (not model_response and isinstance(key, UUID)):
             yield key
-        elif model_response and (key is None or isinstance(key, (int, float, bool))):
-            yield json.dumps(key, allow_nan=False)
         else:
             raise ValueError("invalid JSON mapping key")
         yield item
@@ -87,7 +83,7 @@ def validate_response_size(
             raise error_type(size_message)
         if children is not None:
             identity = id(original)
-            if identity in active or len(frames) > _MAX_JSON_DEPTH:
+            if identity in active or len(frames) > MAX_JSON_DEPTH:
                 raise error_type(invalid_message)
             active.add(identity)
             frames.append((children, identity))
@@ -138,7 +134,7 @@ def validate_answer(
             return "answer is above the maximum"
     if constraints.choices is not None:
         serialized_choices = {
-            json.dumps(choice, ensure_ascii=False, sort_keys=True, allow_nan=False)
+            json.dumps(thaw_json(choice), ensure_ascii=False, sort_keys=True, allow_nan=False)
             for choice in constraints.choices
         }
         if json.dumps(value, ensure_ascii=False, sort_keys=True) not in serialized_choices:

@@ -10,6 +10,7 @@ from sufficiency_engine import (
     AnswerSubmission,
     AssessmentRequest,
     EngineConfig,
+    EngineDependencies,
     InteractionResponse,
     SufficiencyEngine,
 )
@@ -42,12 +43,16 @@ def requirement(**updates):
 
 async def main():
     complete = SufficiencyEngine(
-        model_call=scripted_model(
-            {
-                "requirements": [
-                    requirement(status="available", evidence_quote="Linux", necessity="not_needed")
-                ]
-            }
+        EngineDependencies(
+            model_call=scripted_model(
+                {
+                    "requirements": [
+                        requirement(
+                            status="available", evidence_quote="Linux", necessity="not_needed"
+                        )
+                    ]
+                }
+            )
         )
     )
     complete_result = await complete.execute(AssessmentRequest(task="Deploy the service on Linux."))
@@ -66,11 +71,13 @@ async def main():
         )
 
     incomplete = SufficiencyEngine(
-        model_call=scripted_model(
-            {"requirements": [item]},
-            {"requirements": [requirement(status="available", evidence_quote="Linux")]},
-        ),
-        interrupt_call=answer,
+        EngineDependencies(
+            model_call=scripted_model(
+                {"requirements": [item]},
+                {"requirements": [requirement(status="available", evidence_quote="Linux")]},
+            ),
+            interrupt_call=answer,
+        )
     )
     clarified = await incomplete.execute(AssessmentRequest(task="Deploy the service."))
     assert clarified.sufficient and clarified.iteration_count == 1
@@ -88,11 +95,15 @@ async def main():
         return InteractionResponse(assumption_approvals={payload.assumptions[0].id: True})
 
     with_assumption = SufficiencyEngine(
-        model_call=scripted_model({"requirements": [assumption]}, {"requirements": [assumption]}),
-        interrupt_call=approve,
-        config=EngineConfig(
-            allow_assumptions=True,
-        ),
+        EngineDependencies(
+            model_call=scripted_model(
+                {"requirements": [assumption]}, {"requirements": [assumption]}
+            ),
+            interrupt_call=approve,
+            config=EngineConfig(
+                allow_assumptions=True,
+            ),
+        )
     )
     approved = await with_assumption.execute(AssessmentRequest(task="Deploy the service."))
     assert approved.sufficient and approved.assumptions[0].status == "approved"

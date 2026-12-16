@@ -120,14 +120,18 @@ import asyncio, sqlite3, sys
 sys.path[:0] = [{str(skill / "assets")!r}, {str(ROOT / "examples")!r}]
 from quickstart import ask_user, model_call
 from sqlite_store import SQLitePersistence, SQLiteSemanticArchive
-from sufficiency_engine import AGXAIAudit, AssessmentRequest, SessionScope, SufficiencyEngine
+from sufficiency_engine import (
+    AGXAIAudit, AssessmentRequest, AuditConfig, EngineDependencies, SessionScope, SufficiencyEngine,
+)
 
 async def main():
     path = {str(tmp_path / "store.sqlite3")!r}
     engine = SufficiencyEngine(
-        model_call=model_call, interrupt_call=ask_user,
-        persistence=SQLitePersistence(path),
-        audit=AGXAIAudit(archive=SQLiteSemanticArchive(path)),
+        EngineDependencies(
+            model_call=model_call, interrupt_call=ask_user,
+            persistence=SQLitePersistence(path),
+            audit=AGXAIAudit(AuditConfig(archive=SQLiteSemanticArchive(path))),
+        )
     )
     result = await engine.execute(
         AssessmentRequest(task="Deploy the billing service.", session_id="s1")
@@ -159,10 +163,9 @@ def test_extension_checker_rejects_broken_store_and_sanitizes_errors(tmp_path):
     (tmp_path / "broken.py").write_text(
         "from sufficiency_engine import InMemoryPersistence\n"
         "class Store(InMemoryPersistence):\n"
-        "    async def save(self, scope, state, *, expected_revision, claim):\n"
-        "        state['value'] = 'corrupt'\n"
-        "        return await super().save(\n"
-        "            scope, state, expected_revision=expected_revision, claim=claim)\n"
+        "    async def save(self, request):\n"
+        "        corrupt = request.model_copy(update={'state': {'value': 'corrupt'}})\n"
+        "        return await super().save(corrupt)\n"
         "def fail():\n"
         "    raise RuntimeError('sensitive_backend_detail')\n",
         encoding="utf-8",

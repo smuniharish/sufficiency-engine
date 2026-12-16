@@ -36,7 +36,8 @@ Use ABCs only at the existing extension boundaries.
 3. For storage extensions, run `python scripts/check_extensions.py --json`
    from this skill directory. It checks `PersistenceABC` and
    `SemanticArchiveABC` only; test an `EmbeddingModelABC` through the public
-   `SufficiencyEngine(embedding_model=...)` instead of private modules.
+   `SufficiencyEngine(EngineDependencies(model_call=..., embedding_model=...))`
+   instead of private modules.
    Defaults exercise the real in-memory implementations. To test custom
    factories, select trusted zero-argument constructors explicitly:
 

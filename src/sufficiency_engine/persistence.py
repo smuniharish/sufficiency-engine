@@ -2,54 +2,87 @@
 
 from __future__ import annotations
 
-import json
-import math
 import threading
 import time
 from abc import ABC, abstractmethod
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import Field
 
-from .exceptions import SerializationError, SessionConflictError
+from ._json import FrozenModel, FrozenObject
+from .exceptions import SessionConflictError
 
 _OpaqueIdentifier = Annotated[
-    str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.-]+$")
+    str, Field(strict=True, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.-]+$")
 ]
 
 
-class SessionScope(BaseModel):
+class SessionScope(FrozenModel):
     """Trusted application and tenant scope plus an opaque session identifier.
 
     The storage key is not an authorization mechanism. The host must authorize
     access before passing a scope to the engine.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
     application_id: _OpaqueIdentifier
     tenant_id: _OpaqueIdentifier
     session_id: _OpaqueIdentifier
 
 
-class SessionClaim(BaseModel):
+class SessionClaim(FrozenModel):
     """An atomic lease and fencing token for a session writer."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     owner: UUID
     fence: int = Field(ge=1)
 
 
-class StoredSession(BaseModel):
-    """A JSON-safe, revisioned persistence envelope."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
+class StoredSession(FrozenModel):
+    """A revisioned persistence envelope with an immutable JSON snapshot."""
 
     version: Literal[1] = 1
     revision: int = Field(ge=1)
-    state: dict[str, JsonValue]
+    state: FrozenObject
+
+
+_LeaseSeconds = Annotated[float, Field(gt=0, allow_inf_nan=False, strict=True)]
+_Revision = Annotated[int, Field(ge=1, strict=True)]
+
+
+class AcquireSessionRequest(FrozenModel):
+    """Claim the right to write one scoped session."""
+
+    scope: SessionScope
+    owner: UUID
+    lease_seconds: _LeaseSeconds
+
+
+class _ScopedClaim(FrozenModel):
+    scope: SessionScope
+    claim: SessionClaim
+
+
+class ReleaseSessionRequest(_ScopedClaim):
+    """Release an existing scoped claim without affecting other writers."""
+
+
+class RenewSessionRequest(_ScopedClaim):
+    """Extend a fenced claim on the same scoped session."""
+
+    lease_seconds: _LeaseSeconds
+
+
+class SaveSessionRequest(_ScopedClaim):
+    """Save a JSON snapshot with a claim and compare-and-swap revision."""
+
+    state: FrozenObject
+    expected_revision: _Revision | None
+
+
+class DeleteStoredSessionRequest(_ScopedClaim):
+    """Remove a stored revision without deleting a concurrent update."""
+
+    expected_revision: _Revision
 
 
 class PersistenceABC(ABC):
@@ -61,41 +94,32 @@ class PersistenceABC(ABC):
     """
 
     @abstractmethod
-    async def acquire(self, scope: SessionScope, owner: UUID, lease_seconds: float) -> SessionClaim:
+    async def acquire(self, request: AcquireSessionRequest) -> SessionClaim:
         """Acquire an exclusive, expiring claim or raise a session conflict."""
 
     @abstractmethod
-    async def renew(self, scope: SessionScope, claim: SessionClaim, lease_seconds: float) -> None:
+    async def renew(self, request: RenewSessionRequest) -> None:
         """Extend an active claim, rejecting expired or superseded claims."""
 
     @abstractmethod
-    async def release(self, scope: SessionScope, claim: SessionClaim) -> None:
+    async def release(self, request: ReleaseSessionRequest) -> None:
         """Release only the caller's claim."""
 
     @abstractmethod
     async def load(self, scope: SessionScope) -> StoredSession | None:
-        """Load a copy of the session or return ``None`` if it does not exist."""
+        """Load an immutable snapshot or return ``None`` if it does not exist."""
 
     @abstractmethod
-    async def save(
-        self,
-        scope: SessionScope,
-        state: dict[str, JsonValue],
-        *,
-        expected_revision: int | None,
-        claim: SessionClaim,
-    ) -> StoredSession:
+    async def save(self, request: SaveSessionRequest) -> StoredSession:
         """Atomically save JSON state if the revision and claim still match."""
 
     @abstractmethod
-    async def delete(
-        self, scope: SessionScope, *, expected_revision: int, claim: SessionClaim
-    ) -> None:
+    async def delete(self, request: DeleteStoredSessionRequest) -> None:
         """Atomically delete one session if the revision and claim still match."""
 
 
 class InMemoryPersistence(PersistenceABC):
-    """Thread-safe, copy-isolated ephemeral persistence for tests and small apps."""
+    """Thread-safe ephemeral persistence for tests and small apps."""
 
     def __init__(self) -> None:
         self._states: dict[SessionScope, StoredSession] = {}
@@ -107,9 +131,8 @@ class InMemoryPersistence(PersistenceABC):
         current = self._claims.get(scope)
         return current is not None and current[0] == claim and current[1] > time.monotonic()
 
-    async def acquire(self, scope: SessionScope, owner: UUID, lease_seconds: float) -> SessionClaim:
-        if not math.isfinite(lease_seconds) or lease_seconds <= 0:
-            raise ValueError("lease_seconds must be positive")
+    async def acquire(self, request: AcquireSessionRequest) -> SessionClaim:
+        scope, owner, lease_seconds = request.scope, request.owner, request.lease_seconds
         with self._lock:
             current = self._claims.get(scope)
             if current is not None and current[1] > time.monotonic():
@@ -120,15 +143,15 @@ class InMemoryPersistence(PersistenceABC):
             self._claims[scope] = (claim, time.monotonic() + lease_seconds)
             return claim
 
-    async def renew(self, scope: SessionScope, claim: SessionClaim, lease_seconds: float) -> None:
-        if not math.isfinite(lease_seconds) or lease_seconds <= 0:
-            raise ValueError("lease_seconds must be positive")
+    async def renew(self, request: RenewSessionRequest) -> None:
+        scope, claim, lease_seconds = request.scope, request.claim, request.lease_seconds
         with self._lock:
             if not self._active(scope, claim):
                 raise SessionConflictError("session claim is expired or superseded")
             self._claims[scope] = (claim, time.monotonic() + lease_seconds)
 
-    async def release(self, scope: SessionScope, claim: SessionClaim) -> None:
+    async def release(self, request: ReleaseSessionRequest) -> None:
+        scope, claim = request.scope, request.claim
         with self._lock:
             current = self._claims.get(scope)
             if current is not None and current[0] == claim:
@@ -136,41 +159,27 @@ class InMemoryPersistence(PersistenceABC):
 
     async def load(self, scope: SessionScope) -> StoredSession | None:
         with self._lock:
-            state = self._states.get(scope)
-            return None if state is None else state.model_copy(deep=True)
+            return self._states.get(scope)
 
-    async def save(
-        self,
-        scope: SessionScope,
-        state: dict[str, JsonValue],
-        *,
-        expected_revision: int | None,
-        claim: SessionClaim,
-    ) -> StoredSession:
-        try:
-            safe_state = json.loads(json.dumps(state, allow_nan=False))
-            if not isinstance(safe_state, dict) or safe_state != state:
-                raise ValueError("state must be a JSON object")
-        except (TypeError, ValueError) as exc:
-            raise SerializationError("session state is not JSON serializable") from exc
+    async def save(self, request: SaveSessionRequest) -> StoredSession:
+        scope, claim = request.scope, request.claim
         with self._lock:
             if not self._active(scope, claim):
                 raise SessionConflictError("session claim is expired or superseded")
             current = self._states.get(scope)
             revision = None if current is None else current.revision
-            if expected_revision != revision:
+            if request.expected_revision != revision:
                 raise SessionConflictError("session revision changed")
-            saved = StoredSession(revision=(revision or 0) + 1, state=safe_state)
+            saved = StoredSession(revision=(revision or 0) + 1, state=request.state)
             self._states[scope] = saved
-            return saved.model_copy(deep=True)
+            return saved
 
-    async def delete(
-        self, scope: SessionScope, *, expected_revision: int, claim: SessionClaim
-    ) -> None:
+    async def delete(self, request: DeleteStoredSessionRequest) -> None:
+        scope, claim = request.scope, request.claim
         with self._lock:
             if not self._active(scope, claim):
                 raise SessionConflictError("session claim is expired or superseded")
             current = self._states.get(scope)
-            if current is None or current.revision != expected_revision:
+            if current is None or current.revision != request.expected_revision:
                 raise SessionConflictError("session revision changed")
             del self._states[scope]

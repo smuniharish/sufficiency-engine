@@ -21,7 +21,12 @@ from sufficiency_engine.models import (
     RequirementStatus,
     RiskLevel,
 )
-from sufficiency_engine.policy import apply_blocking_policy, transition_requirement
+from sufficiency_engine.policy import (
+    BlockingPolicyRequest,
+    TransitionRequirementRequest,
+    apply_blocking_policy,
+    transition_requirement,
+)
 
 
 def requirement(
@@ -48,7 +53,9 @@ def requirement(
 )
 def test_blocking_table_without_approved_assumptions(classification, status, require_optional):
     item = requirement(classification=classification, status=status, blocking=True)
-    (evaluated,) = apply_blocking_policy([item], require_optional=require_optional)
+    (evaluated,) = apply_blocking_policy(
+        BlockingPolicyRequest(requirements=[item], require_optional=require_optional)
+    )
     required = classification is not RequirementClassification.OPTIONAL or require_optional
     assert evaluated.blocking is (required and status is not RequirementStatus.AVAILABLE)
     assert evaluated.id == item.id
@@ -77,7 +84,11 @@ def test_assumptions_require_approval_and_safe_policy(
         reversible=reversible,
         status=approval,
     )
-    (evaluated,) = apply_blocking_policy([item], [assumption], allow_assumptions=enabled)
+    (evaluated,) = apply_blocking_policy(
+        BlockingPolicyRequest(
+            requirements=[item], assumptions=[assumption], allow_assumptions=enabled
+        )
+    )
     assert evaluated.blocking is blocking
 
 
@@ -90,7 +101,7 @@ def test_transitive_optional_dependencies_block_without_reclassification():
         dependencies=(leaf.id,),
     )
     root = requirement("root", status=RequirementStatus.AVAILABLE, dependencies=(middle.id,))
-    result = apply_blocking_policy([root, middle, leaf])
+    result = apply_blocking_policy(BlockingPolicyRequest(requirements=[root, middle, leaf]))
     assert [item.key for item in result if item.blocking] == ["leaf"]
     assert result[-1].classification is RequirementClassification.OPTIONAL
 
@@ -98,7 +109,10 @@ def test_transitive_optional_dependencies_block_without_reclassification():
 def test_unrelated_optional_and_retired_requirements_do_not_block():
     optional = requirement("optional", classification=RequirementClassification.OPTIONAL)
     retired = requirement("retired", lifecycle=RequirementLifecycle.RETIRED, blocking=True)
-    assert not any(item.blocking for item in apply_blocking_policy([optional, retired]))
+    assert not any(
+        item.blocking
+        for item in apply_blocking_policy(BlockingPolicyRequest(requirements=[optional, retired]))
+    )
 
 
 def test_optional_contradiction_and_its_prerequisites_are_blocking():
@@ -109,10 +123,18 @@ def test_optional_contradiction_and_its_prerequisites_are_blocking():
         status=RequirementStatus.AVAILABLE,
         dependencies=(dependency.id,),
     )
-    result = apply_blocking_policy([optional, dependency], unresolved_contradictions={optional.id})
+    result = apply_blocking_policy(
+        BlockingPolicyRequest(
+            requirements=[optional, dependency], unresolved_contradictions={optional.id}
+        )
+    )
     assert all(item.blocking for item in result)
     with pytest.raises(DependencyError, match="unknown requirement"):
-        apply_blocking_policy([optional, dependency], unresolved_contradictions={uuid4()})
+        apply_blocking_policy(
+            BlockingPolicyRequest(
+                requirements=[optional, dependency], unresolved_contradictions={uuid4()}
+            )
+        )
 
 
 def test_diamond_dependencies_are_not_cycles():
@@ -120,7 +142,10 @@ def test_diamond_dependencies_are_not_cycles():
     left = requirement("left", dependencies=(leaf.id,))
     right = requirement("right", dependencies=(leaf.id,))
     root = requirement("root", dependencies=(left.id, right.id))
-    assert len(apply_blocking_policy([root, left, right, leaf])) == 4
+    assert (
+        len(apply_blocking_policy(BlockingPolicyRequest(requirements=[root, left, right, leaf])))
+        == 4
+    )
 
 
 def test_cycles_unknown_and_inactive_dependencies_fail_closed():
@@ -128,39 +153,62 @@ def test_cycles_unknown_and_inactive_dependencies_fail_closed():
     second = requirement("second", dependencies=(first.id,))
     cyclic = first.model_copy(update={"dependencies": (second.id,)})
     with pytest.raises(DependencyError, match="cycle"):
-        apply_blocking_policy([cyclic, second])
+        apply_blocking_policy(BlockingPolicyRequest(requirements=[cyclic, second]))
     with pytest.raises(DependencyError, match="unknown or inactive"):
-        apply_blocking_policy([second])
+        apply_blocking_policy(BlockingPolicyRequest(requirements=[second]))
     retired = first.model_copy(update={"lifecycle": RequirementLifecycle.RETIRED})
     with pytest.raises(DependencyError, match="unknown or inactive"):
-        apply_blocking_policy([retired, second])
+        apply_blocking_policy(BlockingPolicyRequest(requirements=[retired, second]))
 
 
 def test_duplicate_ids_keys_edges_and_limits_are_rejected():
     item = requirement()
     with pytest.raises(DependencyError, match="duplicate requirement ID"):
-        apply_blocking_policy([item, item])
+        apply_blocking_policy(BlockingPolicyRequest(requirements=[item, item]))
     with pytest.raises(DependencyError, match="duplicate requirement key"):
-        apply_blocking_policy([item, requirement()])
+        apply_blocking_policy(BlockingPolicyRequest(requirements=[item, requirement()]))
     duplicate_edge = requirement("other", dependencies=(item.id, item.id))
     with pytest.raises(DependencyError, match="duplicate dependency"):
-        apply_blocking_policy([item, duplicate_edge])
+        apply_blocking_policy(BlockingPolicyRequest(requirements=[item, duplicate_edge]))
     with pytest.raises(DependencyError, match="requirement limit"):
-        apply_blocking_policy([item, requirement("other")], limits=Limits(max_requirements=1))
+        apply_blocking_policy(
+            BlockingPolicyRequest(
+                requirements=[item, requirement("other")], limits=Limits(max_requirements=1)
+            )
+        )
     with pytest.raises(DependencyError, match="dependency edge limit"):
-        apply_blocking_policy([item, duplicate_edge], limits=Limits(max_dependency_edges=1))
+        apply_blocking_policy(
+            BlockingPolicyRequest(
+                requirements=[item, duplicate_edge], limits=Limits(max_dependency_edges=1)
+            )
+        )
 
 
 def test_lifecycle_transitions_preserve_identity_and_reject_resurrection():
     original = requirement()
-    satisfied = transition_requirement(original, RequirementLifecycle.SATISFIED)
+    satisfied = transition_requirement(
+        TransitionRequirementRequest(requirement=original, lifecycle=RequirementLifecycle.SATISFIED)
+    )
     assert satisfied.id == original.id
     assert satisfied.updated_at >= original.updated_at
-    assert transition_requirement(satisfied, RequirementLifecycle.SATISFIED) is satisfied
-    active = transition_requirement(satisfied, RequirementLifecycle.ACTIVE)
-    retired = transition_requirement(active, RequirementLifecycle.RETIRED)
+    assert (
+        transition_requirement(
+            TransitionRequirementRequest(
+                requirement=satisfied, lifecycle=RequirementLifecycle.SATISFIED
+            )
+        )
+        is satisfied
+    )
+    active = transition_requirement(
+        TransitionRequirementRequest(requirement=satisfied, lifecycle=RequirementLifecycle.ACTIVE)
+    )
+    retired = transition_requirement(
+        TransitionRequirementRequest(requirement=active, lifecycle=RequirementLifecycle.RETIRED)
+    )
     with pytest.raises(ValueError, match="invalid requirement lifecycle"):
-        transition_requirement(retired, RequirementLifecycle.ACTIVE)
+        transition_requirement(
+            TransitionRequirementRequest(requirement=retired, lifecycle=RequirementLifecycle.ACTIVE)
+        )
 
 
 @given(
@@ -175,7 +223,9 @@ def test_generated_lifecycle_paths_preserve_identity_and_terminal_states(path, t
     current = original
     for target in [*path, terminal]:
         previous = current
-        current = transition_requirement(current, target)
+        current = transition_requirement(
+            TransitionRequirementRequest(requirement=current, lifecycle=target)
+        )
         assert current.id == original.id
         assert current.source_evidence_ids == original.source_evidence_ids
         assert current.classification is original.classification
@@ -184,10 +234,17 @@ def test_generated_lifecycle_paths_preserve_identity_and_terminal_states(path, t
         assert current.updated_at >= previous.updated_at
     for target in RequirementLifecycle:
         if target is terminal:
-            assert transition_requirement(current, target) is current
+            assert (
+                transition_requirement(
+                    TransitionRequirementRequest(requirement=current, lifecycle=target)
+                )
+                is current
+            )
         else:
             with pytest.raises(ValueError, match="invalid requirement lifecycle"):
-                transition_requirement(current, target)
+                transition_requirement(
+                    TransitionRequirementRequest(requirement=current, lifecycle=target)
+                )
 
 
 def test_available_requires_evidence():

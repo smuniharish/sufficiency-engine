@@ -7,12 +7,15 @@ decision through AGXAI. Settings are validated into an `EngineConfig`, and
 for every option.
 
 ```python
+from sufficiency_engine import EngineDependencies
 from sufficiency_engine import AssessmentRequest, EngineConfig, Limits, SufficiencyEngine
 
 engine = SufficiencyEngine(
-    model_call=model_call,
-    interrupt_call=ask_user,
-    config=EngineConfig(max_iterations=3, limits=Limits(max_questions=8)),
+    EngineDependencies(
+        model_call=model_call,
+        interrupt_call=ask_user,
+        config=EngineConfig(max_iterations=3, limits=Limits(max_questions=8)),
+    )
 )
 result = await engine.execute(AssessmentRequest(task="Deploy the billing service."))
 ```
@@ -29,8 +32,24 @@ for policy consequences, failure handling, and remaining I/O.
 
 ::: sufficiency_engine.engine.SufficiencyEngine
 
+::: sufficiency_engine.engine.EngineDependencies
+
 ::: sufficiency_engine.models.AssessmentRequest
+
+::: sufficiency_engine.models.DeleteSessionRequest
+
+::: sufficiency_engine.models.DeletePreviewAuditRequest
 
 ::: sufficiency_engine.config.EngineConfig
 
 ::: sufficiency_engine.config.Limits
+
+## Deterministic policy
+
+::: sufficiency_engine.policy.BlockingPolicyRequest
+
+::: sufficiency_engine.policy.apply_blocking_policy
+
+::: sufficiency_engine.policy.TransitionRequirementRequest
+
+::: sufficiency_engine.policy.transition_requirement

@@ -5,7 +5,7 @@ from uuid import UUID
 
 from pydantic import Field
 
-from .models import FrozenModel
+from ._json import FrozenModel
 
 
 class Observation(FrozenModel):

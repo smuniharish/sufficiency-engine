@@ -13,6 +13,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, Interrupt, interrupt
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
+from .._json import FrozenJson, FrozenModel, FrozenObject
 from .._state import AssessmentState
 from ..engine import SufficiencyEngine
 from ..exceptions import (
@@ -38,25 +39,21 @@ class AssessmentGraphInput(BaseModel):
     source_references: tuple[UUID, ...] | None = None
 
 
-class AssessmentGraphOutput(BaseModel):
+class AssessmentGraphOutput(FrozenModel):
     """Readiness output returned to the host graph."""
 
-    model_config = ConfigDict(extra="forbid")
-
-    readiness: dict[str, JsonValue] | None = None
+    readiness: FrozenObject | None = None
 
 
-class AssessmentGraphState(BaseModel):
+class AssessmentGraphState(FrozenModel):
     """Internal state restored only from the host's trusted checkpoint."""
-
-    model_config = ConfigDict(extra="forbid")
 
     task: str
     session_id: str | None = None
-    source_references: list[str] | None = None
-    assessment: dict[str, JsonValue] | None = None
-    response: JsonValue = None
-    readiness: dict[str, JsonValue] | None = None
+    source_references: tuple[str, ...] | None = None
+    assessment: FrozenObject | None = None
+    response: FrozenJson = None
+    readiness: FrozenObject | None = None
 
 
 class _GraphResult(TypedDict, total=False):
@@ -77,7 +74,7 @@ def _restore_assessment(
     *,
     task: str | None,
     session_id: str | None,
-    source_references: list[str] | None,
+    source_references: list[str] | tuple[str, ...] | None,
 ) -> AssessmentState:
     try:
         assessment = engine._unseal(saved)
@@ -278,9 +275,16 @@ class _AssessmentGraph:
         return self._graph.get_graph(**kwargs)
 
 
-def build_assessment_graph(
-    engine: SufficiencyEngine, *, checkpointer: BaseCheckpointSaver | None = None
-):
+class AssessmentGraphConfig(BaseModel):
+    """Runtime dependencies for a standalone or embedded assessment graph."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
+
+    engine: SufficiencyEngine
+    checkpointer: BaseCheckpointSaver | None = None
+
+
+def build_assessment_graph(config: AssessmentGraphConfig) -> _AssessmentGraph:
     """Build a task-entry subgraph using LangGraph's authoritative checkpoints.
 
     The host owns the checkpointer and must resume with the same thread ID.
@@ -288,11 +292,10 @@ def build_assessment_graph(
     and owns terminal notification; ``command_call`` is not invoked by this
     adapter because a restarted graph node could replay external side effects.
 
-    Args:
-        engine: Engine providing model, policy, and AGXAI capabilities.
-        checkpointer: A saver for standalone use; a parent graph may instead
-            supply its own checkpointer to the compiled subgraph.
     """
+    if not isinstance(config, AssessmentGraphConfig):
+        raise ConfigurationError("config must be an AssessmentGraphConfig")
+    engine, checkpointer = config.engine, config.checkpointer
 
     async def prepare(state: AssessmentGraphState) -> dict[str, JsonValue]:
         task = state.task

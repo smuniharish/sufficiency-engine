@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from agxai import Decision as XAIDecision
-from agxai import Execution, ExecutionContext, StoreFilter
+from agxai import Execution, ExecutionContext, RecordLookup, StoreFilter
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableConfig
@@ -14,11 +14,22 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 from pydantic import BaseModel, JsonValue
 
-from sufficiency_engine import AGXAIAudit, AssessmentResult, EngineConfig, SufficiencyEngine
+from sufficiency_engine import (
+    AGXAIAudit,
+    AssessmentResult,
+    AuditConfig,
+    EngineConfig,
+    EngineDependencies,
+    SufficiencyEngine,
+)
 from sufficiency_engine._state import AssessmentState
 from sufficiency_engine.config import Limits
 from sufficiency_engine.exceptions import ClarificationError, ConfigurationError, ProvenanceError
-from sufficiency_engine.integrations.langgraph import AssessmentGraphInput, build_assessment_graph
+from sufficiency_engine.integrations.langgraph import (
+    AssessmentGraphConfig,
+    AssessmentGraphInput,
+    build_assessment_graph,
+)
 from sufficiency_engine.provenance import InMemorySemanticArchive
 
 
@@ -70,8 +81,10 @@ def answer(payload):
 
 async def test_interrupt_resume_uses_same_checkpoint_and_no_standalone_session():
     calls = []
-    engine = SufficiencyEngine(model_call=model_with_calls(calls))
-    graph = build_assessment_graph(engine, checkpointer=InMemorySaver())
+    engine = SufficiencyEngine(EngineDependencies(model_call=model_with_calls(calls)))
+    graph = build_assessment_graph(
+        AssessmentGraphConfig(engine=engine, checkpointer=InMemorySaver())
+    )
     config = {"configurable": {"thread_id": "graph-thread"}}
     first = await graph.ainvoke({"task": "Deploy the service", "session_id": "graph"}, config)
     payload = first["__interrupt__"][0].value
@@ -86,10 +99,51 @@ async def test_interrupt_resume_uses_same_checkpoint_and_no_standalone_session()
     assert len(calls) == 2
 
 
+async def test_nested_answer_round_trips_through_the_graph_checkpoint_as_json():
+    item = {**proposal(), "answer_type": "object"}
+    replies = iter((item, {**item, "status": "available", "evidence_quote": "east"}))
+    engine = SufficiencyEngine(
+        EngineDependencies(model_call=lambda _: {"requirements": [next(replies)]})
+    )
+    saver = InMemorySaver()
+    graph_config = AssessmentGraphConfig(engine=engine, checkpointer=saver)
+    thread = {"configurable": {"thread_id": "nested-json"}}
+    graph = build_assessment_graph(graph_config)
+    paused = await graph.ainvoke({"task": "Deploy the service"}, thread)
+    question = paused["__interrupt__"][0].value["questions"][0]
+    original = {"targets": [{"zones": ["east"]}]}
+    result = await graph.ainvoke(
+        Command(
+            resume={
+                "answers": [
+                    {
+                        "question_id": question["id"],
+                        "values": {question["requirement_ids"][0]: original},
+                    }
+                ],
+            }
+        ),
+        thread,
+    )
+
+    original["targets"][0]["zones"].clear()
+    restored_graph = build_assessment_graph(graph_config)
+    checkpoint = await restored_graph.aget_state(thread)
+    wire = checkpoint.values["assessment"]["answers"][0]["value"]
+    assert wire == {"targets": [{"zones": ["east"]}]}
+    readiness = AssessmentResult.model_validate(result["readiness"])
+    assert readiness.sufficient
+    with pytest.raises(TypeError):
+        readiness.answers[0].value["targets"][0]["zones"] = ()  # type: ignore[unsupported-operation]
+
+
 async def test_finished_graph_thread_does_not_repeat_assessment_or_accept_a_new_task():
     calls = []
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls(calls)), checkpointer=InMemorySaver()
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(EngineDependencies(model_call=model_with_calls(calls))),
+            checkpointer=InMemorySaver(),
+        )
     )
     config = {"configurable": {"thread_id": "finished-thread"}}
     paused = await graph.ainvoke({"task": "Deploy", "session_id": "finished"}, config)
@@ -106,7 +160,10 @@ async def test_finished_graph_thread_does_not_repeat_assessment_or_accept_a_new_
 async def test_invalid_resume_reinterrupts_without_discarding_state():
     calls = []
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls(calls)), checkpointer=InMemorySaver()
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(EngineDependencies(model_call=model_with_calls(calls))),
+            checkpointer=InMemorySaver(),
+        )
     )
     config = {"configurable": {"thread_id": "bad-answer"}}
     first = await graph.ainvoke({"task": "Deploy"}, config)
@@ -136,9 +193,14 @@ class FlakyArchive(InMemorySemanticArchive):
 async def test_checkpointed_audit_intent_can_be_replayed_without_rediscovery():
     calls = []
     engine = SufficiencyEngine(
-        model_call=model_with_calls(calls), audit=AGXAIAudit(archive=FlakyArchive())
+        EngineDependencies(
+            model_call=model_with_calls(calls),
+            audit=AGXAIAudit(AuditConfig(archive=FlakyArchive())),
+        )
     )
-    graph = build_assessment_graph(engine, checkpointer=InMemorySaver())
+    graph = build_assessment_graph(
+        AssessmentGraphConfig(engine=engine, checkpointer=InMemorySaver())
+    )
     config = {"configurable": {"thread_id": "audit-retry"}}
     failed = await graph.ainvoke({"task": "Deploy", "session_id": "retry"}, config)
     assert failed["readiness"] is not None
@@ -153,10 +215,14 @@ async def test_checkpointed_audit_intent_can_be_replayed_without_rediscovery():
 async def test_repeated_malformed_resumes_exhaust_checkpointed_iteration_budget():
     calls = []
     graph = build_assessment_graph(
-        SufficiencyEngine(
-            model_call=model_with_calls(calls), config=EngineConfig(max_iterations=2)
-        ),
-        checkpointer=InMemorySaver(),
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(
+                EngineDependencies(
+                    model_call=model_with_calls(calls), config=EngineConfig(max_iterations=2)
+                )
+            ),
+            checkpointer=InMemorySaver(),
+        )
     )
     config = {"configurable": {"thread_id": "bounded-invalid"}}
     initial = await graph.ainvoke({"task": "Deploy"}, config)
@@ -176,7 +242,10 @@ async def test_repeated_malformed_resumes_exhaust_checkpointed_iteration_budget(
 
 async def test_graph_rejects_invalid_or_mismatched_entry_state():
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls([])), checkpointer=InMemorySaver()
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(EngineDependencies(model_call=model_with_calls([]))),
+            checkpointer=InMemorySaver(),
+        )
     )
     for session_id in ("", " "):
         with pytest.raises(ConfigurationError, match="invalid graph task-entry input"):
@@ -199,7 +268,10 @@ async def test_graph_rejects_invalid_or_mismatched_entry_state():
 async def test_graph_rejects_forged_results_and_command_state_updates():
     calls = []
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls(calls)), checkpointer=InMemorySaver()
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(EngineDependencies(model_call=model_with_calls(calls))),
+            checkpointer=InMemorySaver(),
+        )
     )
     config = {"configurable": {"thread_id": "forgery"}}
     for field in ("assessment", "readiness"):
@@ -236,10 +308,14 @@ async def test_graph_rejects_forged_results_and_command_state_updates():
 
 async def test_graph_resume_requires_real_checkpointed_provenance():
     calls = []
-    audit = AGXAIAudit()
+    audit = AGXAIAudit(AuditConfig())
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls(calls), audit=audit),
-        checkpointer=InMemorySaver(),
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(
+                EngineDependencies(model_call=model_with_calls(calls), audit=audit)
+            ),
+            checkpointer=InMemorySaver(),
+        )
     )
     config = {"configurable": {"thread_id": "missing-provenance"}}
     first = await graph.ainvoke({"task": "Deploy", "session_id": "audit"}, config)
@@ -270,10 +346,12 @@ async def test_graph_resume_requires_real_checkpointed_provenance():
 @pytest.mark.parametrize("child_checkpointer", [False, True])
 async def test_parent_graph_can_retry_resume_after_provenance_is_repaired(child_checkpointer):
     calls = []
-    audit = AGXAIAudit()
-    engine = SufficiencyEngine(model_call=model_with_calls(calls), audit=audit)
+    audit = AGXAIAudit(AuditConfig())
+    engine = SufficiencyEngine(EngineDependencies(model_call=model_with_calls(calls), audit=audit))
     node = build_assessment_graph(
-        engine, checkpointer=InMemorySaver() if child_checkpointer else None
+        AssessmentGraphConfig(
+            engine=engine, checkpointer=InMemorySaver() if child_checkpointer else None
+        )
     )
 
     async def readiness(state: HostState, config: RunnableConfig):
@@ -312,10 +390,12 @@ async def test_parent_graph_can_retry_resume_after_provenance_is_repaired(child_
 @pytest.mark.parametrize("child_checkpointer", [False, True])
 async def test_parent_graph_retries_a_failed_audit_without_rediscovery(child_checkpointer):
     calls = []
-    audit = AGXAIAudit(archive=FlakyArchive())
-    engine = SufficiencyEngine(model_call=model_with_calls(calls), audit=audit)
+    audit = AGXAIAudit(AuditConfig(archive=FlakyArchive()))
+    engine = SufficiencyEngine(EngineDependencies(model_call=model_with_calls(calls), audit=audit))
     node = build_assessment_graph(
-        engine, checkpointer=InMemorySaver() if child_checkpointer else None
+        AssessmentGraphConfig(
+            engine=engine, checkpointer=InMemorySaver() if child_checkpointer else None
+        )
     )
 
     async def readiness(state: HostState, config: RunnableConfig):
@@ -344,10 +424,14 @@ async def test_parent_graph_recovers_when_answer_audit_fails(child_checkpointer)
     archive = FlakyArchive()
     archive.fail_once = False
     engine = SufficiencyEngine(
-        model_call=model_with_calls(calls), audit=AGXAIAudit(archive=archive)
+        EngineDependencies(
+            model_call=model_with_calls(calls), audit=AGXAIAudit(AuditConfig(archive=archive))
+        )
     )
     node = build_assessment_graph(
-        engine, checkpointer=InMemorySaver() if child_checkpointer else None
+        AssessmentGraphConfig(
+            engine=engine, checkpointer=InMemorySaver() if child_checkpointer else None
+        )
     )
 
     async def readiness(state: HostState, config: RunnableConfig):
@@ -384,7 +468,10 @@ async def test_parent_graph_recovers_when_answer_audit_fails(child_checkpointer)
 )
 async def test_graph_rejects_mismatched_checkpoint_channels(tampered, message):
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls([])), checkpointer=InMemorySaver()
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(EngineDependencies(model_call=model_with_calls([]))),
+            checkpointer=InMemorySaver(),
+        )
     )
     config = {"configurable": {"thread_id": "tampered-checkpoint"}}
     first = await graph.ainvoke({"task": "Deploy", "session_id": "session"}, config)
@@ -396,22 +483,27 @@ async def test_graph_rejects_mismatched_checkpoint_channels(tampered, message):
 
 async def test_graph_rejects_a_checkpoint_with_forged_readiness():
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls([])), checkpointer=InMemorySaver()
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(EngineDependencies(model_call=model_with_calls([]))),
+            checkpointer=InMemorySaver(),
+        )
     )
     config = {"configurable": {"thread_id": "forged-readiness"}}
     paused = await graph.ainvoke({"task": "Deploy", "session_id": "audit"}, config)
     payload = paused["__interrupt__"][0].value
     ready_engine = SufficiencyEngine(
-        model_call=lambda _messages: {
-            "requirements": [
-                {
-                    **proposal(),
-                    "status": "available",
-                    "evidence_quote": "Linux",
-                    "necessity": "not_needed",
-                }
-            ]
-        }
+        EngineDependencies(
+            model_call=lambda _messages: {
+                "requirements": [
+                    {
+                        **proposal(),
+                        "status": "available",
+                        "evidence_quote": "Linux",
+                        "necessity": "not_needed",
+                    }
+                ]
+            }
+        )
     )
     from sufficiency_engine import AssessmentRequest
 
@@ -427,7 +519,10 @@ async def test_graph_rejects_a_checkpoint_with_forged_readiness():
 @pytest.mark.parametrize("forgery", ["no-assessment", "incomplete", "completed"])
 async def test_graph_rejects_readiness_inconsistent_with_its_checkpoint(forgery):
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls([])), checkpointer=InMemorySaver()
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(EngineDependencies(model_call=model_with_calls([]))),
+            checkpointer=InMemorySaver(),
+        )
     )
     config = {"configurable": {"thread_id": "readiness-mismatch"}}
     paused = await graph.ainvoke({"task": "Deploy"}, config)
@@ -446,7 +541,10 @@ async def test_graph_rejects_readiness_inconsistent_with_its_checkpoint(forgery)
 
 async def test_graph_rejects_removed_checkpoint_source_references():
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls([])), checkpointer=InMemorySaver()
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(EngineDependencies(model_call=model_with_calls([]))),
+            checkpointer=InMemorySaver(),
+        )
     )
     config = {"configurable": {"thread_id": "removed-source"}}
     paused = await graph.ainvoke({"task": "Deploy", "source_references": [str(uuid4())]}, config)
@@ -458,8 +556,10 @@ async def test_graph_rejects_removed_checkpoint_source_references():
 
 async def test_graph_rejects_a_checkpoint_reset_to_an_unstarted_assessment():
     calls = []
-    engine = SufficiencyEngine(model_call=model_with_calls(calls))
-    graph = build_assessment_graph(engine, checkpointer=InMemorySaver())
+    engine = SufficiencyEngine(EngineDependencies(model_call=model_with_calls(calls)))
+    graph = build_assessment_graph(
+        AssessmentGraphConfig(engine=engine, checkpointer=InMemorySaver())
+    )
     config = {"configurable": {"thread_id": "reset-assessment"}}
     paused = await graph.ainvoke({"task": "Deploy"}, config)
     assessment = engine._unseal((await graph.aget_state(config)).values["assessment"])
@@ -489,7 +589,10 @@ async def test_graph_rejects_a_checkpoint_reset_to_an_unstarted_assessment():
 async def test_graph_rejects_checkpoint_missing_assessment_identity(field):
     calls = []
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls(calls)), checkpointer=InMemorySaver()
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(EngineDependencies(model_call=model_with_calls(calls))),
+            checkpointer=InMemorySaver(),
+        )
     )
     config = {"configurable": {"thread_id": "missing-identity"}}
     paused = await graph.ainvoke({"task": "Deploy"}, config)
@@ -502,7 +605,7 @@ async def test_graph_rejects_checkpoint_missing_assessment_identity(field):
 
 
 async def test_graph_does_not_return_success_if_telemetry_alters_verified_provenance():
-    audit = AGXAIAudit()
+    audit = AGXAIAudit(AuditConfig())
     item = {
         **proposal(),
         "status": "available",
@@ -519,16 +622,22 @@ async def test_graph_does_not_return_success_if_telemetry_alters_verified_proven
                 run_id=event.run_id,
                 thread_id="graph-verification",
             )
-            decision = await audit.archive.get(event.decision_id, context=context)
+            decision = await audit.archive.get(
+                RecordLookup(entity_id=str(event.decision_id), context=context)
+            )
             assert isinstance(decision, XAIDecision)
             await audit.archive.record(decision.model_copy(update={"selected_action": "altered"}))
 
     engine = SufficiencyEngine(
-        model_call=lambda _messages: {"requirements": [item]},
-        telemetry_call=telemetry,
-        audit=audit,
+        EngineDependencies(
+            model_call=lambda _messages: {"requirements": [item]},
+            telemetry_call=telemetry,
+            audit=audit,
+        )
     )
-    graph = build_assessment_graph(engine, checkpointer=InMemorySaver())
+    graph = build_assessment_graph(
+        AssessmentGraphConfig(engine=engine, checkpointer=InMemorySaver())
+    )
     result = await graph.ainvoke(
         {"task": "Deploy Linux", "session_id": "graph-verification"},
         {"configurable": {"thread_id": "graph-verification"}},
@@ -540,13 +649,20 @@ async def test_graph_does_not_return_success_if_telemetry_alters_verified_proven
 
 async def test_graph_resume_requires_a_checkpoint():
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls([])), checkpointer=InMemorySaver()
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(EngineDependencies(model_call=model_with_calls([]))),
+            checkpointer=InMemorySaver(),
+        )
     )
     with pytest.raises(ConfigurationError, match="checkpoint"):
         await graph.ainvoke(
             Command(resume={"answers": []}), {"configurable": {"thread_id": "missing"}}
         )
-    graph_without_saver = build_assessment_graph(SufficiencyEngine(model_call=model_with_calls([])))
+    graph_without_saver = build_assessment_graph(
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(EngineDependencies(model_call=model_with_calls([])))
+        )
+    )
     with pytest.raises(ConfigurationError, match="checkpoint"):
         await graph_without_saver.ainvoke(Command())
 
@@ -554,7 +670,10 @@ async def test_graph_resume_requires_a_checkpoint():
 async def test_graph_cancellation_finishes_without_reassessment():
     calls = []
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls(calls)), checkpointer=InMemorySaver()
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(EngineDependencies(model_call=model_with_calls(calls))),
+            checkpointer=InMemorySaver(),
+        )
     )
     config = {"configurable": {"thread_id": "cancelled-graph"}}
     await graph.ainvoke({"task": "Deploy"}, config)
@@ -567,7 +686,10 @@ async def test_graph_cancellation_finishes_without_reassessment():
 
 async def test_graph_rejects_oversized_resume_before_consuming_checkpoint():
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls([])), checkpointer=InMemorySaver()
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(EngineDependencies(model_call=model_with_calls([]))),
+            checkpointer=InMemorySaver(),
+        )
     )
     config = {"configurable": {"thread_id": "large-response"}}
     paused = await graph.ainvoke({"task": "Deploy"}, config)
@@ -583,10 +705,12 @@ async def test_graph_rejects_oversized_resume_before_consuming_checkpoint():
 async def test_embedded_graph_rejects_an_oversized_response_and_can_resume():
     calls = []
     engine = SufficiencyEngine(
-        model_call=model_with_calls(calls),
-        config=EngineConfig(limits=Limits(max_clarification_bytes=512)),
+        EngineDependencies(
+            model_call=model_with_calls(calls),
+            config=EngineConfig(limits=Limits(max_clarification_bytes=512)),
+        )
     )
-    node = build_assessment_graph(engine)
+    node = build_assessment_graph(AssessmentGraphConfig(engine=engine))
 
     async def readiness(state: HostState, config: RunnableConfig):
         return await node(state, config)
@@ -611,8 +735,8 @@ async def test_embedded_graph_rejects_an_oversized_response_and_can_resume():
 async def test_graph_checks_checkpoint_task_scope_session_and_source_references():
     calls = []
     saver = InMemorySaver()
-    engine = SufficiencyEngine(model_call=model_with_calls(calls))
-    graph = build_assessment_graph(engine, checkpointer=saver)
+    engine = SufficiencyEngine(EngineDependencies(model_call=model_with_calls(calls)))
+    graph = build_assessment_graph(AssessmentGraphConfig(engine=engine, checkpointer=saver))
     config = {"configurable": {"thread_id": "trusted-boundary"}}
     source = uuid4()
     entry = {"task": "Deploy", "session_id": "session", "source_references": [str(source)]}
@@ -628,7 +752,12 @@ async def test_graph_checks_checkpoint_task_scope_session_and_source_references(
         with pytest.raises(ConfigurationError, match=r"do(?:es)? not match"):
             await graph.ainvoke(changed, config)
     other_scope = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls([]), tenant_id="other"), checkpointer=saver
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(
+                EngineDependencies(model_call=model_with_calls([]), tenant_id="other")
+            ),
+            checkpointer=saver,
+        )
     )
     with pytest.raises(ConfigurationError, match="scope does not match"):
         await other_scope.ainvoke(Command(resume=answer(payload)), config)
@@ -642,7 +771,10 @@ async def test_graph_discovery_failure_produces_a_failed_readiness_result():
         return "not discovery JSON"
 
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=invalid_model), checkpointer=InMemorySaver()
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(EngineDependencies(model_call=invalid_model)),
+            checkpointer=InMemorySaver(),
+        )
     )
     result = await graph.ainvoke(
         {"task": "Deploy"}, {"configurable": {"thread_id": "invalid-model"}}
@@ -658,7 +790,10 @@ async def test_graph_discovery_failure_produces_a_failed_readiness_result():
 async def test_graph_streams_interrupt_and_resume_from_typed_input():
     calls = []
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls(calls)), checkpointer=InMemorySaver()
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(EngineDependencies(model_call=model_with_calls(calls))),
+            checkpointer=InMemorySaver(),
+        )
     )
     config = {"configurable": {"thread_id": "stream"}}
     first = [
@@ -683,10 +818,14 @@ async def test_graph_streams_interrupt_and_resume_from_typed_input():
 
 
 async def test_graph_stream_refuses_missing_provenance_without_consuming_resume():
-    audit = AGXAIAudit()
+    audit = AGXAIAudit(AuditConfig())
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls([]), audit=audit),
-        checkpointer=InMemorySaver(),
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(
+                EngineDependencies(model_call=model_with_calls([]), audit=audit)
+            ),
+            checkpointer=InMemorySaver(),
+        )
     )
     config = {"configurable": {"thread_id": "stream-retry"}}
     first = await graph.ainvoke({"task": "Deploy", "session_id": "audit"}, config)
@@ -713,10 +852,14 @@ async def test_graph_stream_refuses_missing_provenance_without_consuming_resume(
 
 @pytest.mark.parametrize("method", ["invoke", "stream"])
 async def test_sync_finished_graph_refuses_missing_provenance(method):
-    audit = AGXAIAudit()
+    audit = AGXAIAudit(AuditConfig())
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls([]), audit=audit),
-        checkpointer=InMemorySaver(),
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(
+                EngineDependencies(model_call=model_with_calls([]), audit=audit)
+            ),
+            checkpointer=InMemorySaver(),
+        )
     )
     config = {"configurable": {"thread_id": "sync-tampered"}}
     paused = await graph.ainvoke({"task": "Deploy"}, config)
@@ -744,7 +887,10 @@ async def test_sync_finished_graph_refuses_missing_provenance(method):
 
 def test_sync_graph_entry_points_reject_forged_state():
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls([])), checkpointer=InMemorySaver()
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(EngineDependencies(model_call=model_with_calls([]))),
+            checkpointer=InMemorySaver(),
+        )
     )
     config = {"configurable": {"thread_id": "sync-forgery"}}
     for method in (graph.invoke, graph.stream):
@@ -754,7 +900,10 @@ def test_sync_graph_entry_points_reject_forged_state():
 
 async def test_sync_graph_entry_guards_check_existing_checkpoint(monkeypatch):
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls([])), checkpointer=InMemorySaver()
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(EngineDependencies(model_call=model_with_calls([]))),
+            checkpointer=InMemorySaver(),
+        )
     )
     config = {"configurable": {"thread_id": "sync-checkpoint"}}
     await graph.ainvoke({"task": "Deploy", "session_id": "session"}, config)
@@ -770,7 +919,11 @@ async def test_sync_graph_entry_guards_check_existing_checkpoint(monkeypatch):
 
 
 async def test_graph_snapshot_errors_are_not_silenced(monkeypatch):
-    graph = build_assessment_graph(SufficiencyEngine(model_call=model_with_calls([])))
+    graph = build_assessment_graph(
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(EngineDependencies(model_call=model_with_calls([])))
+        )
+    )
 
     def broken(_config):
         raise ValueError("checkpoint failure")
@@ -789,7 +942,10 @@ async def test_graph_snapshot_errors_are_not_silenced(monkeypatch):
 async def test_graph_rejects_non_mapping_input_without_model_calls():
     calls = []
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls(calls)), checkpointer=InMemorySaver()
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(EngineDependencies(model_call=model_with_calls(calls))),
+            checkpointer=InMemorySaver(),
+        )
     )
     with pytest.raises(ConfigurationError, match="task-entry mapping"):
         await graph.ainvoke(1, {"configurable": {"thread_id": "invalid"}})
@@ -809,7 +965,9 @@ async def test_stateless_graph_can_assess_without_a_checkpointer(monkeypatch):
             ]
         }
 
-    graph = build_assessment_graph(SufficiencyEngine(model_call=model))
+    graph = build_assessment_graph(
+        AssessmentGraphConfig(engine=SufficiencyEngine(EngineDependencies(model_call=model)))
+    )
     result = await graph.ainvoke(AssessmentGraphInput(task="Deploy Linux"))
     assert AssessmentResult.model_validate(result["readiness"]).sufficient
     streamed = [
@@ -827,7 +985,10 @@ async def test_stateless_graph_can_assess_without_a_checkpointer(monkeypatch):
 
 async def test_graph_rejects_invalid_checkpoint_assessment_schema():
     graph = build_assessment_graph(
-        SufficiencyEngine(model_call=model_with_calls([])), checkpointer=InMemorySaver()
+        AssessmentGraphConfig(
+            engine=SufficiencyEngine(EngineDependencies(model_call=model_with_calls([]))),
+            checkpointer=InMemorySaver(),
+        )
     )
     config = {"configurable": {"thread_id": "invalid-checkpoint"}}
     first = await graph.ainvoke({"task": "Deploy"}, config)

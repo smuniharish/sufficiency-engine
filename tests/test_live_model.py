@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from sufficiency_engine import AssessmentRequest
+from sufficiency_engine import AssessmentRequest, EngineDependencies
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -39,7 +39,7 @@ def model_call():
 
 
 async def test_complete_task_is_sufficient_and_audited(model_call):
-    result = await SufficiencyEngine(model_call=model_call).execute(
+    result = await SufficiencyEngine(EngineDependencies(model_call=model_call)).execute(
         AssessmentRequest(task="Translate the sentence 'Good morning' into French.")
     )
 
@@ -50,7 +50,7 @@ async def test_complete_task_is_sufficient_and_audited(model_call):
 
 
 async def test_complete_code_task_accepts_model_evidence(model_call):
-    result = await SufficiencyEngine(model_call=model_call).execute(
+    result = await SufficiencyEngine(EngineDependencies(model_call=model_call)).execute(
         AssessmentRequest(
             task="Write a Python function that returns the sum of a list of integers."
         )
@@ -61,7 +61,7 @@ async def test_complete_code_task_accepts_model_evidence(model_call):
 
 
 async def test_missing_information_blocks_readiness(model_call):
-    result = await SufficiencyEngine(model_call=model_call).execute(
+    result = await SufficiencyEngine(EngineDependencies(model_call=model_call)).execute(
         AssessmentRequest(task="Book a flight for me.")
     )
 
@@ -72,7 +72,7 @@ async def test_missing_information_blocks_readiness(model_call):
 
 
 async def test_missing_computation_input_blocks_readiness(model_call):
-    result = await SufficiencyEngine(model_call=model_call).execute(
+    result = await SufficiencyEngine(EngineDependencies(model_call=model_call)).execute(
         AssessmentRequest(task="Calculate the sum of my list of integers.")
     )
 
@@ -83,7 +83,7 @@ async def test_missing_computation_input_blocks_readiness(model_call):
 async def test_clarification_answer_resolves_the_task(model_call):
     asked: list[str] = []
     result = await SufficiencyEngine(
-        model_call=model_call, interrupt_call=scripted_answerer("French", asked)
+        EngineDependencies(model_call=model_call, interrupt_call=scripted_answerer("French", asked))
     ).execute(
         AssessmentRequest(
             task="Translate the sentence 'Good morning' into the language my customer speaks."
@@ -99,7 +99,7 @@ async def test_clarification_answer_resolves_the_task(model_call):
 async def test_season_answer_resolves_the_task(model_call):
     asked: list[str] = []
     result = await SufficiencyEngine(
-        model_call=model_call, interrupt_call=scripted_answerer("Autumn", asked)
+        EngineDependencies(model_call=model_call, interrupt_call=scripted_answerer("Autumn", asked))
     ).execute(AssessmentRequest(task="Write a haiku about my favourite season."))
 
     assert asked

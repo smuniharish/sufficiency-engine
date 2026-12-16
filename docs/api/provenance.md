@@ -8,15 +8,29 @@ optional extension point for duplicate-question warnings. See
 [Detect semantic duplicates](../guide/how-to/semantic-duplicates.md).
 
 ```python
+from sufficiency_engine import AuditConfig
+from sufficiency_engine import EngineDependencies
 from sufficiency_engine import AGXAIAudit, SufficiencyEngine
 
 engine = SufficiencyEngine(
-    model_call=model_call,
-    audit=AGXAIAudit(store=provenance_store, archive=semantic_archive),
+    EngineDependencies(
+        model_call=model_call,
+        audit=AGXAIAudit(AuditConfig(store=provenance_store, archive=semantic_archive)),
+    )
 )
 ```
 
 ::: sufficiency_engine.provenance.AGXAIAudit
+
+::: sufficiency_engine.provenance.AuditConfig
+
+::: sufficiency_engine.provenance.PrepareAuditRequest
+
+::: sufficiency_engine.provenance.CommitAuditRequest
+
+::: sufficiency_engine.provenance.VerifyAuditRequest
+
+::: sufficiency_engine.provenance.AuditIntent
 
 ::: sufficiency_engine.provenance.AuditManifest
 

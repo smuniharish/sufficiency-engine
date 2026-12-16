@@ -9,13 +9,22 @@ import json
 import math
 import secrets
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import TypeVar
 from uuid import UUID, uuid4, uuid5
 
-from pydantic import JsonValue, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    StrictBytes,
+    ValidationError,
+    model_validator,
+)
 
 from ._callbacks import invoke
 from ._clarification import (
@@ -25,6 +34,7 @@ from ._clarification import (
     validate_response_size,
 )
 from ._discovery import DiscoveryResponse, RequirementProposal, discover
+from ._json import thaw_json, thaw_object
 from ._state import AssessmentState
 from .config import EngineConfig
 from .embedding import EmbeddingModelABC
@@ -51,6 +61,8 @@ from .models import (
     ClarificationPayload,
     ClarificationQuestion,
     Decision,
+    DeletePreviewAuditRequest,
+    DeleteSessionRequest,
     Diagnostic,
     InteractionResponse,
     NecessityDecision,
@@ -62,11 +74,35 @@ from .models import (
     RequirementLineage,
     RequirementStatus,
     RiskLevel,
-    _thaw_json,
 )
-from .persistence import InMemoryPersistence, PersistenceABC, SessionClaim, SessionScope
-from .policy import apply_blocking_policy, transition_requirement
-from .provenance import AGXAIAudit, AuditIntent, AuditManifest, _intent_matches
+from .persistence import (
+    AcquireSessionRequest,
+    DeleteStoredSessionRequest,
+    InMemoryPersistence,
+    PersistenceABC,
+    ReleaseSessionRequest,
+    RenewSessionRequest,
+    SaveSessionRequest,
+    SessionClaim,
+    SessionScope,
+    _OpaqueIdentifier,
+)
+from .policy import (
+    BlockingPolicyRequest,
+    TransitionRequirementRequest,
+    apply_blocking_policy,
+    transition_requirement,
+)
+from .provenance import (
+    AGXAIAudit,
+    AuditConfig,
+    AuditIntent,
+    AuditManifest,
+    CommitAuditRequest,
+    PrepareAuditRequest,
+    VerifyAuditRequest,
+    _intent_matches,
+)
 from .telemetry import Observation
 
 _COMPLETION_REASONS = {
@@ -96,96 +132,84 @@ def _integrity_key_id(key: bytes) -> str:
     return hmac.new(key, _KEY_ID_DOMAIN, hashlib.sha256).hexdigest()[:32]
 
 
+class EngineDependencies(BaseModel):
+    """Application-owned dependencies, trusted scope, and engine policy.
+
+    The model callback receives provider-neutral messages. The optional
+    interrupt, command, and telemetry callbacks receive clarification
+    payloads, terminal results, and sanitized observations, respectively.
+    Unless provided, each engine creates isolated in-memory session and audit
+    stores. ``config`` controls assessment policy, retries, and limits.
+
+    Keep ``integrity_key`` outside storage. It binds saved state and audit
+    commitments to a host-held secret of at least 32 bytes. Retired keys in
+    ``previous_integrity_keys`` can verify existing sessions; new sessions
+    always use the current key.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, arbitrary_types_allowed=True, hide_input_in_errors=True
+    )
+
+    model_call: Callable[[list[dict[str, str]]], object]
+    interrupt_call: Callable[[ClarificationPayload], object] | None = None
+    command_call: Callable[[AssessmentResult], object] | None = None
+    config: EngineConfig = Field(default_factory=EngineConfig)
+    persistence: PersistenceABC | None = None
+    audit: AGXAIAudit | None = None
+    embedding_model: EmbeddingModelABC | None = None
+    telemetry_call: Callable[[Observation], object] | None = None
+    application_id: _OpaqueIdentifier = "application"
+    tenant_id: _OpaqueIdentifier = "default"
+    integrity_key: StrictBytes | None = Field(default=None, repr=False, exclude=True)
+    previous_integrity_keys: tuple[StrictBytes, ...] = Field(default=(), repr=False, exclude=True)
+
+    @model_validator(mode="after")
+    def _validate_keys(self) -> EngineDependencies:
+        if self.previous_integrity_keys and self.integrity_key is None:
+            raise ValueError("previous_integrity_keys require an integrity_key")
+        keys = self.previous_integrity_keys
+        if self.integrity_key is not None:
+            keys = (self.integrity_key, *keys)
+        if any(len(key) < _MIN_INTEGRITY_KEY_BYTES for key in keys):
+            raise ValueError("integrity_key must be at least 32 bytes")
+        if len(set(keys)) != len(keys):
+            raise ValueError("integrity keys must be distinct")
+        return self
+
+
 class SufficiencyEngine:
     """Assess one task without executing it or managing the host's context.
 
     Args:
-        model_call: Sync or async callback accepting provider-neutral messages.
-        interrupt_call: Optional sync or async clarification callback.
-        command_call: Optional sync or async terminal-result callback.
-        config: Immutable policy, retry, and resource settings.
-        persistence: Application-owned session store; defaults to isolated in-memory storage.
-        audit: Strict AGXAI integration; defaults to real in-memory AGXAI stores.
-        embedding_model: Optional application-owned duplicate-candidate model.
-        telemetry_call: Optional callback receiving sanitized engine observations.
-        application_id: Trusted opaque application scope.
-        tenant_id: Trusted opaque tenant scope.
-        integrity_key: Optional secret of at least 32 bytes, held by the host and
-            never saved. When set, saved state and AGXAI commitments are keyed with
-            it, so a party controlling session storage and AGXAI stores cannot
-            forge, alter, or downgrade an assessment. Keep it stable: sessions
-            sealed under an unknown key, or without a key, fail closed.
-        previous_integrity_keys: Retired keys still accepted for sessions sealed
-            with them. Each session keeps the key it started with; new sessions
-            use ``integrity_key``. Remove a retired key once its sessions finish.
+        dependencies: Application-owned callbacks, stores, scope, and policy.
 
     Synchronous callbacks run in a worker thread. Timeout or cancellation cannot
     forcibly stop an already running synchronous callback. The host must enforce
     authorization for session and tenant identifiers.
     """
 
-    def __init__(
-        self,
-        *,
-        model_call: Callable[..., object],
-        interrupt_call: Callable[..., object] | None = None,
-        command_call: Callable[..., object] | None = None,
-        config: EngineConfig | None = None,
-        persistence: PersistenceABC | None = None,
-        audit: AGXAIAudit | None = None,
-        embedding_model: EmbeddingModelABC | None = None,
-        telemetry_call: Callable[..., object] | None = None,
-        application_id: str = "application",
-        tenant_id: str = "default",
-        integrity_key: bytes | None = None,
-        previous_integrity_keys: Sequence[bytes] = (),
-    ) -> None:
-        if isinstance(previous_integrity_keys, (bytes, str)) or not isinstance(
-            previous_integrity_keys, Sequence
-        ):
-            raise ConfigurationError("previous_integrity_keys must be a sequence of keys")
-        if previous_integrity_keys and integrity_key is None:
-            raise ConfigurationError("previous_integrity_keys require an integrity_key")
-        keys = () if integrity_key is None else (integrity_key, *previous_integrity_keys)
-        for key in keys:
-            if not isinstance(key, bytes) or len(key) < _MIN_INTEGRITY_KEY_BYTES:
-                raise ConfigurationError("integrity_key must be at least 32 bytes")
+    def __init__(self, dependencies: EngineDependencies) -> None:
+        if not isinstance(dependencies, EngineDependencies):
+            raise ConfigurationError("dependencies must be EngineDependencies")
+        integrity_key = dependencies.integrity_key
+        keys = (
+            () if integrity_key is None else (integrity_key, *dependencies.previous_integrity_keys)
+        )
         self._integrity_keys = {_integrity_key_id(key): key for key in keys}
-        if len(self._integrity_keys) != len(keys):
-            raise ConfigurationError("integrity keys must be distinct")
         self._integrity_key_id = None if integrity_key is None else _integrity_key_id(integrity_key)
-        if not callable(model_call):
-            raise ConfigurationError("model_call must be callable")
-        if interrupt_call is not None and not callable(interrupt_call):
-            raise ConfigurationError("interrupt_call must be callable")
-        if command_call is not None and not callable(command_call):
-            raise ConfigurationError("command_call must be callable")
-        if telemetry_call is not None and not callable(telemetry_call):
-            raise ConfigurationError("telemetry_call must be callable")
-        if config is not None and not isinstance(config, EngineConfig):
-            raise ConfigurationError("config must be an EngineConfig")
-        self.config = config if config is not None else EngineConfig()
-        try:
-            SessionScope(
-                application_id=application_id, tenant_id=tenant_id, session_id="validation"
-            )
-        except ValidationError as exc:
-            raise ConfigurationError("invalid engine configuration") from exc
-        self.model_call = model_call
-        self.interrupt_call = interrupt_call
-        self.command_call = command_call
-        self.telemetry_call = telemetry_call
-        self.persistence = persistence if persistence is not None else InMemoryPersistence()
-        self.audit = audit if audit is not None else AGXAIAudit()
-        if not isinstance(self.persistence, PersistenceABC):
-            raise ConfigurationError("persistence must implement PersistenceABC")
-        if not isinstance(self.audit, AGXAIAudit):
-            raise ConfigurationError("audit must be an AGXAIAudit")
-        if embedding_model is not None and not isinstance(embedding_model, EmbeddingModelABC):
-            raise ConfigurationError("embedding_model must implement EmbeddingModelABC")
-        self.embedding_model = embedding_model
-        self.application_id = application_id
-        self.tenant_id = tenant_id
+        self.config = dependencies.config
+        self.model_call = dependencies.model_call
+        self.interrupt_call = dependencies.interrupt_call
+        self.command_call = dependencies.command_call
+        self.telemetry_call = dependencies.telemetry_call
+        self.persistence = (
+            InMemoryPersistence() if dependencies.persistence is None else dependencies.persistence
+        )
+        self.audit = AGXAIAudit(AuditConfig()) if dependencies.audit is None else dependencies.audit
+        self.embedding_model = dependencies.embedding_model
+        self.application_id = dependencies.application_id
+        self.tenant_id = dependencies.tenant_id
         timeout = self.config.limits.callback_timeout_seconds
         retries = self.config.max_model_retries
         backoff = sum(min(0.1 * (2**attempt), 1.0) for attempt in range(retries))
@@ -244,7 +268,7 @@ class SufficiencyEngine:
         """Restore saved state only if its keyed seal and session run binding hold."""
         if not isinstance(saved, Mapping):
             raise SerializationError(_INVALID_STATE)
-        payload = dict(saved)
+        payload = thaw_object(saved) if isinstance(saved, MappingProxyType) else dict(saved)
         seal = payload.pop("integrity_seal", None)
         try:
             state = AssessmentState.model_validate(payload)
@@ -376,7 +400,11 @@ class SufficiencyEngine:
             supplied = response
             while True:
                 await self._persistence_call(
-                    self.persistence.renew(scope, claim, self._lease_seconds)
+                    self.persistence.renew(
+                        RenewSessionRequest(
+                            scope=scope, claim=claim, lease_seconds=self._lease_seconds
+                        )
+                    )
                 )
                 if state.pending_audit is not None:
                     try:
@@ -516,14 +544,16 @@ class SufficiencyEngine:
                 supplied = None
                 revision = await self._save(state, revision, claim)
 
-    async def delete_session(self, session_id: str) -> None:
+    async def delete_session(self, request: DeleteSessionRequest) -> None:
         """Delete a saved session and its AGXAI run; previews are separate.
 
         The AGXAI run is bound to the session scope, so this also removes
         provenance left without a saved session, such as by an interrupted first
         save or a LangGraph assessment using this session ID. Repeating it is safe.
         """
-        scope = self._scope(session_id)
+        if not isinstance(request, DeleteSessionRequest):
+            raise ConfigurationError("request must be a DeleteSessionRequest")
+        scope = self._scope(request.session_id)
         from agxai import ExecutionContext
 
         context = ExecutionContext(
@@ -547,34 +577,36 @@ class SufficiencyEngine:
             await self._fence(scope, claim)
             await self.audit.delete_run(context)
             await self._persistence_call(
-                self.persistence.delete(scope, expected_revision=revision, claim=claim)
+                self.persistence.delete(
+                    DeleteStoredSessionRequest(scope=scope, expected_revision=revision, claim=claim)
+                )
             )
 
-    async def delete_preview_audit(self, *, session_id: str, run_id: UUID) -> None:
+    async def delete_preview_audit(self, request: DeletePreviewAuditRequest) -> None:
         """Delete one preview's AGXAI run in this engine's application and tenant.
 
         Use the session ID and preview_run_id returned by execute. No session is
-        read or modified. The host must authorize the run ID: AGXAI deletion is
-        scoped by application, tenant, and run, not by session ID or run type.
+        read or modified. The host must authorize the run ID. The audit checks
+        that surviving records match the full preview context before deletion.
         Repeating a completed or partially failed deletion is safe.
 
         Raises:
-            ConfigurationError: If either identifier is invalid.
-            ProvenanceError: If deletion fails or its outcome is ambiguous; retry.
+            ConfigurationError: If the input is not a DeletePreviewAuditRequest.
+            ProvenanceError: If records do not match the preview or deletion fails.
         """
-        scope = self._scope(session_id)
-        if not isinstance(run_id, UUID):
-            raise ConfigurationError("preview run ID must be a UUID")
+        if not isinstance(request, DeletePreviewAuditRequest):
+            raise ConfigurationError("request must be a DeletePreviewAuditRequest")
+        scope = self._scope(request.session_id)
         from agxai import ExecutionContext
 
         context = ExecutionContext(
             application_id=scope.application_id,
             tenant_id=scope.tenant_id,
             graph_id="sufficiency-engine",
-            run_id=run_id,
+            run_id=request.run_id,
             thread_id=scope.session_id,
         )
-        await self.audit.delete_run(context)
+        await self.audit._delete_preview(context)
 
     @staticmethod
     async def _persistence_call(operation: Awaitable[_T]) -> _T:
@@ -588,7 +620,9 @@ class SufficiencyEngine:
     @asynccontextmanager
     async def _claimed(self, scope: SessionScope) -> AsyncGenerator[SessionClaim]:
         claim = await self._persistence_call(
-            self.persistence.acquire(scope, uuid4(), self._lease_seconds)
+            self.persistence.acquire(
+                AcquireSessionRequest(scope=scope, owner=uuid4(), lease_seconds=self._lease_seconds)
+            )
         )
         owner = asyncio.current_task()
         assert owner is not None
@@ -601,7 +635,11 @@ class SufficiencyEngine:
                     try:
                         async with asyncio.timeout(self._lease_seconds / 3):
                             await self._persistence_call(
-                                self.persistence.renew(scope, claim, self._lease_seconds)
+                                self.persistence.renew(
+                                    RenewSessionRequest(
+                                        scope=scope, claim=claim, lease_seconds=self._lease_seconds
+                                    )
+                                )
                             )
                     except TimeoutError as exc:
                         raise PersistenceError("session lease renewal timed out") from exc
@@ -620,7 +658,9 @@ class SufficiencyEngine:
                 try:
                     await asyncio.gather(renewal, return_exceptions=True)
                 finally:
-                    await self._persistence_call(self.persistence.release(scope, claim))
+                    await self._persistence_call(
+                        self.persistence.release(ReleaseSessionRequest(scope=scope, claim=claim))
+                    )
         except asyncio.CancelledError as exc:
             # Undo only the heartbeat's own cancellation; an external one still propagates.
             if failures and owner.uncancel() == 0:
@@ -630,15 +670,21 @@ class SufficiencyEngine:
     async def _fence(self, scope: SessionScope, claim: SessionClaim | None) -> None:
         """Confirm the lease and fencing token immediately around AGXAI writes."""
         if claim is not None:
-            await self._persistence_call(self.persistence.renew(scope, claim, self._lease_seconds))
+            await self._persistence_call(
+                self.persistence.renew(
+                    RenewSessionRequest(scope=scope, claim=claim, lease_seconds=self._lease_seconds)
+                )
+            )
 
     async def _save(self, state: AssessmentState, revision: int | None, claim: SessionClaim) -> int:
         saved = await self._persistence_call(
             self.persistence.save(
-                state.scope,
-                self._seal(state),
-                expected_revision=revision,
-                claim=claim,
+                SaveSessionRequest(
+                    scope=state.scope,
+                    state=self._seal(state),
+                    expected_revision=revision,
+                    claim=claim,
+                )
             )
         )
         return saved.revision
@@ -660,12 +706,12 @@ class SufficiencyEngine:
                 "evidence_ids": [str(evidence_id) for evidence_id in item.source_evidence_ids],
                 "dependencies": [str(dependency_id) for dependency_id in item.dependencies],
                 "answers": [
-                    answer.value
+                    thaw_json(answer.value)
                     for answer in state.answers
                     if answer.requirement_id == item.id and answer.status is AnswerStatus.VALID
                 ],
                 "answer_history": [
-                    {"value": answer.value, "status": answer.status.value}
+                    {"value": thaw_json(answer.value), "status": answer.status.value}
                     for answer in state.answers
                     if answer.requirement_id == item.id
                 ],
@@ -697,7 +743,7 @@ class SufficiencyEngine:
             return (uuid5(state.assessment_id, "task-input"),)
         for answer in reversed(state.answers):
             if answer.status is AnswerStatus.VALID and answer.requirement_id in requirement_ids:
-                text = json.dumps(answer.value, ensure_ascii=False, allow_nan=False)
+                text = json.dumps(thaw_json(answer.value), ensure_ascii=False, allow_nan=False)
                 if _contains_whitespace_normalized(quote, text):
                     return (
                         uuid5(
@@ -920,7 +966,9 @@ class SufficiencyEngine:
                     if change.operation == "retire"
                     else RequirementLifecycle.SUPERSEDED
                 )
-                requirements[item.key] = transition_requirement(item, lifecycle)
+                requirements[item.key] = transition_requirement(
+                    TransitionRequirementRequest(requirement=item, lifecycle=lifecycle)
+                )
                 replacements[item.id] = successor_ids
             for item in successor_items:
                 updates: dict[str, object] = {
@@ -1006,12 +1054,14 @@ class SufficiencyEngine:
         try:
             state.requirements = list(
                 apply_blocking_policy(
-                    state.requirements,
-                    state.assumptions,
-                    require_optional=self.config.require_optional,
-                    allow_assumptions=self.config.allow_assumptions,
-                    unresolved_contradictions=state.unresolved_contradictions,
-                    limits=self.config.limits,
+                    BlockingPolicyRequest(
+                        requirements=state.requirements,
+                        assumptions=state.assumptions,
+                        require_optional=self.config.require_optional,
+                        allow_assumptions=self.config.allow_assumptions,
+                        unresolved_contradictions=state.unresolved_contradictions,
+                        limits=self.config.limits,
+                    )
                 )
             )
         except SufficiencyError:
@@ -1181,7 +1231,7 @@ class SufficiencyEngine:
                 and candidate.risk is RiskLevel.LOW
                 and candidate.reversible
                 and validate_answer(
-                    candidate.value,
+                    thaw_json(candidate.value),
                     proposal.answer_type,
                     proposal.constraints,
                     self.config.limits.max_answer_bytes,
@@ -1345,23 +1395,25 @@ class SufficiencyEngine:
 
     def _audit_intent(self, state: AssessmentState, action: str, *, terminal: bool) -> AuditIntent:
         intent = self.audit.prepare(
-            scope=state.scope,
-            run_id=state.run_id,
-            assessment_id=state.assessment_id,
-            started_at=state.started_at,
-            step=state.iterations,
-            action=action,
-            requirements=state.requirements,
-            terminal=terminal,
-            source_references=state.source_references,
-            questions=state.questions,
-            answers=state.answers,
-            decisions=state.decisions,
-            previous_requirement_decisions=state.requirement_decision_ids,
-            previous_aggregate_id=state.decision_ids[-1] if state.decision_ids else None,
-            audited_interaction_ids=state.audited_interaction_ids,
-            rejected_response_steps=state.rejected_response_steps,
-            previous_sequence=state.audit_sequence,
+            PrepareAuditRequest(
+                scope=state.scope,
+                run_id=state.run_id,
+                assessment_id=state.assessment_id,
+                started_at=state.started_at,
+                step=state.iterations,
+                action=action,
+                requirements=state.requirements,
+                terminal=terminal,
+                source_references=state.source_references,
+                questions=state.questions,
+                answers=state.answers,
+                decisions=state.decisions,
+                previous_requirement_decisions=state.requirement_decision_ids,
+                previous_aggregate_id=state.decision_ids[-1] if state.decision_ids else None,
+                audited_interaction_ids=state.audited_interaction_ids,
+                rejected_response_steps=state.rejected_response_steps,
+                previous_sequence=state.audit_sequence,
+            )
         )
         decision = intent.decision.model_copy(
             update={
@@ -1412,7 +1464,7 @@ class SufficiencyEngine:
                 raise SerializationError(
                     "audit decision has an invalid requirement identifier"
                 ) from exc
-        manifest = AuditManifest.from_intent(intent, previous=state.audit_manifest)
+        manifest = (state.audit_manifest or AuditManifest()).extend(intent)
         evidence_ids = list(dict.fromkeys((*state.evidence_ids, *(e.id for e in intent.evidence))))
         decision_ids = list(
             dict.fromkeys(
@@ -1433,24 +1485,28 @@ class SufficiencyEngine:
 
         async def verify_committed() -> None:
             await self.audit.verify(
-                scope=state.scope,
-                run_id=state.run_id,
-                assessment_id=state.assessment_id,
-                evidence_ids=evidence_ids,
-                decision_ids=decision_ids,
-                link_ids=link_ids,
-                interaction_ids=interaction_ids,
-                terminal_action=terminal_action,
-                manifest=manifest,
-                started_at=state.started_at,
-                step=state.iterations,
-                state_commitment=self._state_commitment(state, intent=intent),
+                VerifyAuditRequest(
+                    scope=state.scope,
+                    run_id=state.run_id,
+                    assessment_id=state.assessment_id,
+                    evidence_ids=evidence_ids,
+                    decision_ids=decision_ids,
+                    link_ids=link_ids,
+                    interaction_ids=interaction_ids,
+                    terminal_action=terminal_action,
+                    manifest=manifest,
+                    started_at=state.started_at,
+                    step=state.iterations,
+                    state_commitment=self._state_commitment(state, intent=intent),
+                )
             )
 
         try:
             await self._verify_restored_audit(state)
             await self._fence(state.scope, claim)
-            state.warnings.extend(await self.audit.commit(intent, scope=state.scope))
+            state.warnings.extend(
+                await self.audit.commit(CommitAuditRequest(intent=intent, scope=state.scope))
+            )
             await verify_committed()
             await self._fence(state.scope, claim)
             await self._observe(
@@ -1545,23 +1601,25 @@ class SufficiencyEngine:
             raise ProvenanceError("saved assessment has no provenance integrity manifest")
         terminal_action = state.result.status.value if state.result is not None else None
         await self.audit.verify(
-            scope=state.scope,
-            run_id=state.run_id,
-            assessment_id=state.assessment_id,
-            evidence_ids=state.evidence_ids,
-            decision_ids=state.decision_ids,
-            link_ids=state.link_ids,
-            interaction_ids=state.audited_interaction_ids,
-            terminal_action=terminal_action,
-            manifest=state.audit_manifest or AuditManifest(),
-            pending=state.pending_audit,
-            started_at=state.started_at,
-            step=state.iterations,
-            state_commitment=(
-                self._state_commitment(state)
-                if state.pending_audit is None and state.decision_ids
-                else None
-            ),
+            VerifyAuditRequest(
+                scope=state.scope,
+                run_id=state.run_id,
+                assessment_id=state.assessment_id,
+                evidence_ids=state.evidence_ids,
+                decision_ids=state.decision_ids,
+                link_ids=state.link_ids,
+                interaction_ids=state.audited_interaction_ids,
+                terminal_action=terminal_action,
+                manifest=state.audit_manifest or AuditManifest(),
+                pending=state.pending_audit,
+                started_at=state.started_at,
+                step=state.iterations,
+                state_commitment=(
+                    self._state_commitment(state)
+                    if state.pending_audit is None and state.decision_ids
+                    else None
+                ),
+            )
         )
 
     async def _observe(
@@ -1706,14 +1764,15 @@ class SufficiencyEngine:
             elif requirement_id in submission.ambiguous:
                 status, value, reason = (
                     AnswerStatus.AMBIGUOUS,
-                    _thaw_json(submission.values.get(requirement_id)),
+                    submission.values.get(requirement_id),
                     "Answer is ambiguous.",
                 )
                 self._set_requirement(state, requirement_id, RequirementStatus.UNRESOLVED)
             elif requirement_id in submission.values:
-                value = _thaw_json(submission.values[requirement_id])
+                value = submission.values[requirement_id]
+                wire_value = thaw_json(value)
                 reason = validate_answer(
-                    value,
+                    wire_value,
                     question.expected_type,
                     question.constraints,
                     self.config.limits.max_answer_bytes,
@@ -1737,8 +1796,8 @@ class SufficiencyEngine:
                     requirement_id in state.unresolved_contradictions
                     or (
                         previous
-                        and json.dumps(previous[-1].value, sort_keys=True)
-                        != json.dumps(value, sort_keys=True)
+                        and json.dumps(thaw_json(previous[-1].value), sort_keys=True)
+                        != json.dumps(wire_value, sort_keys=True)
                     )
                 ):
                     status, reason = (

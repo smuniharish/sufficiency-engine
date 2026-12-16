@@ -10,9 +10,18 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
 
-from sufficiency_engine import AGXAIAudit, AssessmentRequest, SufficiencyEngine
+from sufficiency_engine import (
+    AGXAIAudit,
+    AssessmentRequest,
+    AuditConfig,
+    EngineDependencies,
+    SufficiencyEngine,
+)
 from sufficiency_engine.exceptions import TransientModelError
-from sufficiency_engine.integrations.opentelemetry import OpenTelemetryObserver
+from sufficiency_engine.integrations.opentelemetry import (
+    OpenTelemetryObserver,
+    OpenTelemetryObserverConfig,
+)
 from sufficiency_engine.provenance import InMemorySemanticArchive
 
 
@@ -22,10 +31,14 @@ async def test_real_otel_spans_metrics_agxai_events_and_sanitized_correlation():
     tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
     reader = InMemoryMetricReader()
     meter_provider = MeterProvider(metric_readers=[reader])
-    observer = OpenTelemetryObserver(tracer_provider=tracer_provider, meter_provider=meter_provider)
+    observer = OpenTelemetryObserver(
+        OpenTelemetryObserverConfig(tracer_provider=tracer_provider, meter_provider=meter_provider)
+    )
     audit = AGXAIAudit(
-        observer=OpenTelemetryObservability(
-            OpenTelemetryObservabilityConfig(tracer_provider=tracer_provider)
+        AuditConfig(
+            observer=OpenTelemetryObservability(
+                OpenTelemetryObservabilityConfig(tracer_provider=tracer_provider)
+            )
         )
     )
     attempts = 0
@@ -49,7 +62,9 @@ async def test_real_otel_spans_metrics_agxai_events_and_sanitized_correlation():
             ]
         }
 
-    engine = SufficiencyEngine(model_call=model, audit=audit, telemetry_call=observer.observe)
+    engine = SufficiencyEngine(
+        EngineDependencies(model_call=model, audit=audit, telemetry_call=observer.observe)
+    )
     tracer = tracer_provider.get_tracer("test-host")
     with tracer.start_as_current_span("host-task"):
         result = await engine.execute(
@@ -123,9 +138,11 @@ async def test_optional_telemetry_failure_is_a_warning_and_does_not_invalidate_a
         }
 
     result = await SufficiencyEngine(
-        model_call=model,
-        telemetry_call=broken_telemetry,
-        audit=AGXAIAudit(observer=FailingObserver()),
+        EngineDependencies(
+            model_call=model,
+            telemetry_call=broken_telemetry,
+            audit=AGXAIAudit(AuditConfig(observer=FailingObserver())),
+        )
     ).execute(AssessmentRequest(task="Linux"))
     assert result.sufficient
     assert result.provenance is not None
@@ -144,7 +161,9 @@ async def test_failed_provenance_marks_error_spans_and_counts_audit_failures():
     tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
     reader = InMemoryMetricReader()
     meter_provider = MeterProvider(metric_readers=[reader])
-    observer = OpenTelemetryObserver(tracer_provider=tracer_provider, meter_provider=meter_provider)
+    observer = OpenTelemetryObserver(
+        OpenTelemetryObserverConfig(tracer_provider=tracer_provider, meter_provider=meter_provider)
+    )
 
     async def model(_messages):
         return {
@@ -161,9 +180,11 @@ async def test_failed_provenance_marks_error_spans_and_counts_audit_failures():
         }
 
     result = await SufficiencyEngine(
-        model_call=model,
-        telemetry_call=observer.observe,
-        audit=AGXAIAudit(archive=FlakyArchive()),
+        EngineDependencies(
+            model_call=model,
+            telemetry_call=observer.observe,
+            audit=AGXAIAudit(AuditConfig(archive=FlakyArchive())),
+        )
     ).execute(AssessmentRequest(task="Linux"))
     assert result.status.value == "failed"
     assert result.errors[-1].code == "provenance_error"

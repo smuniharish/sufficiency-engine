@@ -21,11 +21,12 @@ from sufficiency_engine import (
     AssessmentRequest,
     ClarificationQuestion,
     EmbeddingModelABC,
+    EngineDependencies,
     SufficiencyEngine,
 )
 from sufficiency_engine._clarification import deduplicate_questions
 from sufficiency_engine.models import Requirement, RequirementClassification, RequirementStatus
-from sufficiency_engine.policy import apply_blocking_policy
+from sufficiency_engine.policy import BlockingPolicyRequest, apply_blocking_policy
 
 
 class SyntheticEmbedding(EmbeddingModelABC):
@@ -70,7 +71,7 @@ async def measure(runs: int, operation: Callable[[], Awaitable[None]]) -> dict[s
 
 async def benchmark(runs: int) -> dict[str, object]:
     tracemalloc.start()
-    engine = SufficiencyEngine(model_call=model_call)
+    engine = SufficiencyEngine(EngineDependencies(model_call=model_call))
 
     async def assessment() -> None:
         assert (await engine.execute(AssessmentRequest(task="Deploy on Linux"))).sufficient
@@ -92,7 +93,10 @@ async def benchmark(runs: int) -> dict[str, object]:
         )
 
     async def policy() -> None:
-        assert not any(item.blocking for item in apply_blocking_policy(requirements))
+        assert not any(
+            item.blocking
+            for item in apply_blocking_policy(BlockingPolicyRequest(requirements=requirements))
+        )
 
     requirement_id = uuid4()
     questions = [

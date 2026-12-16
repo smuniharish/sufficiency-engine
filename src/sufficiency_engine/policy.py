@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from uuid import UUID
 
+from pydantic import Field, StrictBool
+
+from ._json import FrozenModel
 from .config import Limits
 from .exceptions import DependencyError
 from .models import (
@@ -39,14 +42,20 @@ _TRANSITIONS = {
 }
 
 
-def transition_requirement(
-    requirement: Requirement, lifecycle: RequirementLifecycle
-) -> Requirement:
+class TransitionRequirementRequest(FrozenModel):
+    """A stable requirement and its requested lifecycle."""
+
+    requirement: Requirement
+    lifecycle: RequirementLifecycle
+
+
+def transition_requirement(request: TransitionRequirementRequest) -> Requirement:
     """Move a requirement through the allowed lifecycle without changing its ID.
 
     Raises:
         ValueError: If the transition is not permitted.
     """
+    requirement, lifecycle = request.requirement, request.lifecycle
     if lifecycle is requirement.lifecycle:
         return requirement
     if lifecycle not in _TRANSITIONS[requirement.lifecycle]:
@@ -100,15 +109,18 @@ def _validate_graph(requirements: Sequence[Requirement], limits: Limits) -> dict
     return by_id
 
 
-def apply_blocking_policy(
-    requirements: Sequence[Requirement],
-    assumptions: Sequence[Assumption] = (),
-    *,
-    require_optional: bool = False,
-    allow_assumptions: bool = False,
-    unresolved_contradictions: Collection[UUID] = (),
-    limits: Limits | None = None,
-) -> tuple[Requirement, ...]:
+class BlockingPolicyRequest(FrozenModel):
+    """Validated requirement graph, assumptions, and readiness policy inputs."""
+
+    requirements: tuple[Requirement, ...]
+    assumptions: tuple[Assumption, ...] = ()
+    require_optional: StrictBool = False
+    allow_assumptions: StrictBool = False
+    unresolved_contradictions: frozenset[UUID] = frozenset()
+    limits: Limits = Field(default_factory=Limits)
+
+
+def apply_blocking_policy(request: BlockingPolicyRequest) -> tuple[Requirement, ...]:
     """Compute blocking deterministically, including required prerequisites.
 
     An assumption satisfies a requirement only when assumptions are enabled,
@@ -118,8 +130,9 @@ def apply_blocking_policy(
     Raises:
         DependencyError: If the requirement graph or its bounds are invalid.
     """
-    by_id = _validate_graph(requirements, limits or Limits())
-    contradictions = set(unresolved_contradictions)
+    requirements = request.requirements
+    by_id = _validate_graph(requirements, request.limits)
+    contradictions = request.unresolved_contradictions
     if not contradictions.issubset(by_id):
         raise DependencyError("contradiction references an unknown requirement")
     required: set[UUID] = set()
@@ -128,7 +141,7 @@ def apply_blocking_policy(
         for requirement in requirements
         if requirement.lifecycle not in _INACTIVE
         and (
-            require_optional
+            request.require_optional
             or requirement.id in contradictions
             or requirement.classification is not RequirementClassification.OPTIONAL
         )
@@ -141,8 +154,8 @@ def apply_blocking_policy(
 
     approved = {
         assumption.requirement_id
-        for assumption in assumptions
-        if allow_assumptions
+        for assumption in request.assumptions
+        if request.allow_assumptions
         and assumption.status is AssumptionStatus.APPROVED
         and assumption.risk is RiskLevel.LOW
         and assumption.reversible

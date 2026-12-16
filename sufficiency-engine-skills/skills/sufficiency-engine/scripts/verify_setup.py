@@ -12,6 +12,8 @@ from sufficiency_engine import (
     AssessmentRequest,
     AssessmentResult,
     ClarificationPayload,
+    DeleteSessionRequest,
+    EngineDependencies,
     InteractionResponse,
     SufficiencyEngine,
 )
@@ -64,13 +66,13 @@ def require(condition: bool, message: str) -> None:
 
 
 async def verify(langgraph: bool) -> list[str]:
-    engine = SufficiencyEngine(model_call=model, interrupt_call=answer)
+    engine = SufficiencyEngine(EngineDependencies(model_call=model, interrupt_call=answer))
     complete = await engine.execute(AssessmentRequest(task="Deploy Linux"))
     clarified = await engine.execute(AssessmentRequest(task="Deploy"))
     require(complete.sufficient and clarified.sufficient, "offline readiness failed")
     require(clarified.iteration_count == 1, "clarification lifecycle failed")
     require(clarified.provenance is not None, "mandatory provenance is missing")
-    await engine.delete_session(clarified.session_id)
+    await engine.delete_session(DeleteSessionRequest(session_id=clarified.session_id))
     checks = [
         "core_readiness",
         "clarification_reassessment",
@@ -81,10 +83,16 @@ async def verify(langgraph: bool) -> list[str]:
         from langgraph.checkpoint.memory import InMemorySaver
         from langgraph.types import Command
 
-        from sufficiency_engine.integrations.langgraph import build_assessment_graph
+        from sufficiency_engine.integrations.langgraph import (
+            AssessmentGraphConfig,
+            build_assessment_graph,
+        )
 
         graph = build_assessment_graph(
-            SufficiencyEngine(model_call=model), checkpointer=InMemorySaver()
+            AssessmentGraphConfig(
+                engine=SufficiencyEngine(EngineDependencies(model_call=model)),
+                checkpointer=InMemorySaver(),
+            )
         )
         config = {"configurable": {"thread_id": "skill-setup"}}
         paused = await graph.ainvoke({"task": "Deploy"}, config)

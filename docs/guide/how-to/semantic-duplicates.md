@@ -11,6 +11,7 @@ Return one finite, non-zero vector per text. Run blocking encoders in a worker
 thread so they do not block the event loop:
 
 ```python
+from sufficiency_engine import EngineDependencies
 import asyncio
 
 from sufficiency_engine import EmbeddingModelABC, SufficiencyEngine
@@ -25,7 +26,9 @@ class LocalEmbedding(EmbeddingModelABC):
         return [[float(value) for value in vector] for vector in vectors]
 
 
-engine = SufficiencyEngine(model_call=model_call, embedding_model=LocalEmbedding(encoder))
+engine = SufficiencyEngine(
+    EngineDependencies(model_call=model_call, embedding_model=LocalEmbedding(encoder))
+)
 ```
 
 `encoder` is any local or hosted embedding model your application is allowed

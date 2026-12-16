@@ -17,12 +17,14 @@ Your graph state supplies `task` and optionally `session_id` and
 assessment and answer state belongs only to the trusted checkpoint.
 
 ```python
+from sufficiency_engine import EngineDependencies
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 from pydantic import BaseModel, JsonValue
 
 from sufficiency_engine import AssessmentResult, SufficiencyEngine
+from sufficiency_engine.integrations.langgraph import AssessmentGraphConfig
 from sufficiency_engine.integrations.langgraph import build_assessment_graph
 
 
@@ -32,10 +34,10 @@ class HostState(BaseModel):
     readiness: dict[str, JsonValue] | None = None
 
 
-engine = SufficiencyEngine(model_call=model_call)
+engine = SufficiencyEngine(EngineDependencies(model_call=model_call))
 
 builder = StateGraph(HostState)
-builder.add_node("readiness", build_assessment_graph(engine))
+builder.add_node("readiness", build_assessment_graph(AssessmentGraphConfig(engine=engine)))
 builder.add_node("work", do_work)
 builder.add_edge(START, "readiness")
 builder.add_conditional_edges(

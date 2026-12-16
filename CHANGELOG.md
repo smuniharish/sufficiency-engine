@@ -2,8 +2,21 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- Package-owned domain operations now take one typed input. This includes
+  engine construction, deletion, integration builders, and the persistence,
+  audit, and policy extension boundaries. `execute(AssessmentRequest(...))`
+  and required LangGraph methods are unchanged. See
+  [Compatibility](docs/project/compatibility.md#migrating-from-the-published-200-api).
+- JSON-bearing models expose read-only mappings and tuples, including after
+  restoration or a validated copy update. JSON dumps still use dictionaries
+  and arrays. Valid existing snapshot and checkpoint wire formats are unchanged.
+
 ### Fixes
 
+- Preview cleanup rejects ordinary assessment run IDs and verifies the full
+  preview context of surviving records before deleting.
 - Match evidence quotes despite whitespace differences, and leave requirements
   unresolved with a warning instead of failing the assessment when a quote
   cannot be matched to supplied task text or an accepted answer.

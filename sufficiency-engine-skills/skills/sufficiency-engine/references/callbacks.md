@@ -46,7 +46,7 @@ repair the sink and resume the same session to replay its persisted stable
 intent. Never create a new successful assessment merely to conceal the failure.
 Durable recovery requires both durable session state and durable AGXAI
 provenance and semantic storage. Saved state is HMAC-sealed; pass a stable
-host-held `SufficiencyEngine(integrity_key=...)` (32+ bytes, kept outside all
+host-held `integrity_key` in `EngineDependencies` (32+ bytes, kept outside all
 stores) so the state and AGXAI records cannot be forged together. Rotate by
 moving the old key to `previous_integrity_keys` until its sessions finish;
 never generate a new key per process.
@@ -56,7 +56,7 @@ assessment references, not verified per-requirement source attribution.
 ## Telemetry
 
 Install the `observability` extra. Construct
-`OpenTelemetryObserver(tracer_provider=..., meter_provider=...)` from
+`OpenTelemetryObserver(OpenTelemetryObserverConfig(tracer_provider=..., meter_provider=...))` from
 `sufficiency_engine.integrations.opentelemetry` with the application's own
 providers, and pass its `observe` method as `telemetry_call`. It does not
 configure global providers or exporters, and records no task or answer text.

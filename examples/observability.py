@@ -23,9 +23,19 @@ from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from prometheus_client import start_http_server
 
-from sufficiency_engine import AGXAIAudit, AssessmentRequest, AssessmentStatus, SufficiencyEngine
+from sufficiency_engine import (
+    AGXAIAudit,
+    AssessmentRequest,
+    AssessmentStatus,
+    AuditConfig,
+    EngineDependencies,
+    SufficiencyEngine,
+)
 from sufficiency_engine.exceptions import TransientModelError
-from sufficiency_engine.integrations.opentelemetry import OpenTelemetryObserver
+from sufficiency_engine.integrations.opentelemetry import (
+    OpenTelemetryObserver,
+    OpenTelemetryObserverConfig,
+)
 from sufficiency_engine.provenance import InMemorySemanticArchive
 
 
@@ -44,12 +54,16 @@ class FailOnceArchive(InMemorySemanticArchive):
 
 
 async def assess(tracer_provider, meter_provider, role: str) -> None:
-    observer = OpenTelemetryObserver(tracer_provider=tracer_provider, meter_provider=meter_provider)
+    observer = OpenTelemetryObserver(
+        OpenTelemetryObserverConfig(tracer_provider=tracer_provider, meter_provider=meter_provider)
+    )
     audit = AGXAIAudit(
-        archive=FailOnceArchive(),
-        observer=OpenTelemetryObservability(
-            OpenTelemetryObservabilityConfig(tracer_provider=tracer_provider)
-        ),
+        AuditConfig(
+            archive=FailOnceArchive(),
+            observer=OpenTelemetryObservability(
+                OpenTelemetryObservabilityConfig(tracer_provider=tracer_provider)
+            ),
+        )
     )
     attempts = 0
 
@@ -72,7 +86,9 @@ async def assess(tracer_provider, meter_provider, role: str) -> None:
             ]
         }
 
-    engine = SufficiencyEngine(model_call=model, audit=audit, telemetry_call=observer.observe)
+    engine = SufficiencyEngine(
+        EngineDependencies(model_call=model, audit=audit, telemetry_call=observer.observe)
+    )
     source_id = uuid4()
     failed = await engine.execute(
         AssessmentRequest(

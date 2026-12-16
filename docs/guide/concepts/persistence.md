@@ -34,12 +34,12 @@ your own database:
 
 | Method | Must |
 | --- | --- |
-| `acquire(scope, owner, lease_seconds)` | Atomically grant an exclusive, expiring claim, or raise `SessionConflictError` |
-| `renew(scope, claim, lease_seconds)` | Extend an active claim; reject an expired or superseded one |
-| `release(scope, claim)` | Release only the caller's own claim |
-| `load(scope)` | Return a copy of the stored session, or `None` |
-| `save(scope, state, expected_revision, claim)` | Write only if the revision and claim still match |
-| `delete(scope, expected_revision, claim)` | Delete only if the revision and claim still match |
+| `acquire(AcquireSessionRequest(...))` | Atomically grant an exclusive, expiring claim, or raise `SessionConflictError` |
+| `renew(RenewSessionRequest(...))` | Extend an active claim; reject an expired or superseded one |
+| `release(ReleaseSessionRequest(...))` | Release only the caller's own claim |
+| `load(SessionScope(...))` | Return an immutable stored session, or `None` |
+| `save(SaveSessionRequest(...))` | Write only if the revision and claim still match |
+| `delete(DeleteStoredSessionRequest(...))` | Delete only if the revision and claim still match |
 
 See [Use durable storage](../how-to/durable-storage.md) for a checklist and a
 contract checker.
@@ -57,9 +57,15 @@ original deployment. An unknown version or missing assessment identity is reject
 before any model call or write. See [Compatibility](../../project/compatibility.md)
 before upgrading with active sessions.
 
+`StoredSession.state` and `SaveSessionRequest.state` expose immutable JSON.
+Write `model_dump(mode="json")["state"]` to a JSON-capable store. Restoration
+validates and freezes the stored data; the envelope and seal formats are
+unchanged. LangGraph checkpoints also carry ordinary JSON, not the in-memory
+immutable containers.
+
 ## Deleting a session
 
-`await engine.delete_session(session_id)` deletes the standalone session and
+`await engine.delete_session(DeleteSessionRequest(session_id=session_id))` deletes the standalone session and
 its AGXAI run, including a run left behind after the session record was lost.
 If deletion stops partway, the session is left as a tombstone:
 resuming it fails, and calling `delete_session` again finishes the deletion.
