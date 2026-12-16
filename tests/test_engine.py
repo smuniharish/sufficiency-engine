@@ -348,11 +348,6 @@ async def test_preview_keeps_optional_not_needed_question_without_asking_availab
     ("items", "limits", "code"),
     [
         (
-            [proposal(status="available", evidence_quote="invented")],
-            Limits(),
-            "model_response_error",
-        ),
-        (
             [
                 proposal(),
                 proposal(
@@ -392,6 +387,33 @@ async def test_preview_fails_explicitly_if_audit_does_not_produce_a_terminal_res
     monkeypatch.setattr(engine, "_commit_audit", AsyncMock())
     with pytest.raises(SerializationError, match="preview has no result"):
         await engine.execute(AssessmentRequest(task="Deploy", preview_only=True))
+
+
+@pytest.mark.parametrize("preview_only", [False, True])
+async def test_evidence_quotes_match_when_whitespace_differs(preview_only):
+    result = await SufficiencyEngine(
+        model_call=fake_model(
+            [proposal(status="available", evidence_quote="Deploy on Linux", necessity="not_needed")]
+        )
+    ).execute(AssessmentRequest(task="Deploy on\nLinux", preview_only=preview_only))
+
+    assert result.sufficient
+    assert result.requirements[0].status is RequirementStatus.AVAILABLE
+    assert not any(warning.code == "unsupported_evidence_quote" for warning in result.warnings)
+
+
+@pytest.mark.parametrize("preview_only", [False, True])
+async def test_unmatched_evidence_quote_keeps_requirement_unresolved(preview_only):
+    result = await SufficiencyEngine(
+        model_call=fake_model([proposal(status="available", evidence_quote="Deploy on Windows")])
+    ).execute(AssessmentRequest(task="Deploy on Linux", preview_only=preview_only))
+
+    assert result.status is AssessmentStatus.INSUFFICIENT
+    assert not result.sufficient
+    assert result.requirements[0].status is RequirementStatus.UNRESOLVED
+    assert result.questions
+    assert any(warning.code == "unsupported_evidence_quote" for warning in result.warnings)
+    assert not result.errors
 
 
 async def test_resume_rejects_unknown_persisted_schema_without_rediscovery():
@@ -1453,8 +1475,9 @@ async def test_model_cannot_claim_availability_using_unprovided_evidence():
     result = await SufficiencyEngine(model_call=fake_model([item])).execute(
         AssessmentRequest(task="Deploy")
     )
-    assert result.status is AssessmentStatus.FAILED
-    assert result.errors[0].code == "model_response_error"
+    assert result.status is AssessmentStatus.INSUFFICIENT
+    assert result.requirements[0].status is RequirementStatus.UNRESOLVED
+    assert any(warning.code == "unsupported_evidence_quote" for warning in result.warnings)
 
 
 async def test_optional_prerequisite_of_required_requirement_is_clarified():
@@ -2418,13 +2441,16 @@ async def test_new_requirement_cannot_borrow_another_requirements_answer():
     region = proposal(key="region", description="Geographic deployment region")
     result = await SufficiencyEngine(
         model_call=fake_model(
-            [platform], [available(platform, "Linux"), available(region, "Linux")]
+            [platform],
+            [available(platform, "Linux"), available(region, "Linux")],
+            [available(platform, "Linux"), available(region, "Linux")],
         ),
         interrupt_call=lambda payload: submission(payload, "Linux"),
     ).execute(AssessmentRequest(task="Deploy the service"))
-    assert result.status is AssessmentStatus.FAILED
-    assert not result.sufficient
-    assert result.errors[-1].code == "model_response_error"
+    assert result.sufficient
+    assert any(warning.code == "unsupported_evidence_quote" for warning in result.warnings)
+    region_requirement = next(item for item in result.requirements if item.key == "region")
+    assert any(answer.requirement_id == region_requirement.id for answer in result.answers)
 
 
 async def test_existing_requirement_cannot_cite_a_sibling_answer():
@@ -2443,12 +2469,33 @@ async def test_existing_requirement_cannot_cite_a_sibling_answer():
 
     result = await SufficiencyEngine(
         model_call=fake_model(
-            [platform, region], [available(platform, "Linux"), available(region, "Linux")]
+            [platform, region],
+            [available(platform, "Linux"), available(region, "Linux")],
+            [available(platform, "Linux"), available(region, "Linux")],
         ),
         interrupt_call=interrupt,
     ).execute(AssessmentRequest(task="Deploy the service"))
-    assert result.status is AssessmentStatus.FAILED
-    assert not result.sufficient
+    assert result.sufficient
+    assert any(warning.code == "unsupported_evidence_quote" for warning in result.warnings)
+
+
+async def test_mismatched_owned_answer_quote_does_not_establish_availability():
+    engine = SufficiencyEngine(model_call=fake_model([]))
+    state = engine._new_state("Deploy", engine._scope("test"), ())
+    requirement_id = uuid4()
+    state.answers.append(
+        Answer(
+            question_id=uuid4(),
+            requirement_id=requirement_id,
+            value="Linux",
+            status=AnswerStatus.VALID,
+        )
+    )
+
+    evidence = engine._evidence_for_quote(state, "Windows", frozenset({requirement_id}))
+
+    assert evidence == ()
+    assert state.warnings[0].code == "unsupported_evidence_quote"
 
 
 async def test_explicit_supersede_lineage_may_carry_parent_answer_evidence():
@@ -3516,12 +3563,6 @@ async def test_superseding_does_not_hide_unresolved_answer_contradiction():
             {},
             "model_response_error",
             "empty evidence quote",
-        ),
-        (
-            [[proposal()], [proposal(status="available", evidence_quote="Windows")]],
-            {},
-            "model_response_error",
-            "not supplied",
         ),
         (
             [[proposal()], [proposal(classification="optional")]],

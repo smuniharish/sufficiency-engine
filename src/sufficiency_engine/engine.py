@@ -86,6 +86,11 @@ _KEY_ID_DOMAIN = b"sufficiency-engine/key-id/v1"
 _INVALID_STATE = "session state has an invalid or unsupported schema"
 
 
+def _contains_whitespace_normalized(quote: str, text: str) -> bool:
+    """Match evidence despite differences in whitespace encoding or layout."""
+    return " ".join(quote.split()) in " ".join(text.split())
+
+
 def _integrity_key_id(key: bytes) -> str:
     """Identify a key without revealing it, so sessions can select their sealing key."""
     return hmac.new(key, _KEY_ID_DOMAIN, hashlib.sha256).hexdigest()[:32]
@@ -688,19 +693,28 @@ class SufficiencyEngine:
         """
         if not quote.strip():
             raise ModelResponseError("available requirement has an empty evidence quote")
-        if quote in state.task:
+        if _contains_whitespace_normalized(quote, state.task):
             return (uuid5(state.assessment_id, "task-input"),)
         for answer in reversed(state.answers):
             if answer.status is AnswerStatus.VALID and answer.requirement_id in requirement_ids:
                 text = json.dumps(answer.value, ensure_ascii=False, allow_nan=False)
-                if quote in text:
+                if _contains_whitespace_normalized(quote, text):
                     return (
                         uuid5(
                             state.assessment_id,
                             f"answer-evidence:{answer.id}",
                         ),
                     )
-        raise ModelResponseError("model cited evidence that was not supplied")
+        state.warnings.append(
+            Diagnostic(
+                code="unsupported_evidence_quote",
+                message=(
+                    "A model-provided evidence quote could not be matched to the task "
+                    "or an accepted answer; the requirement remains unresolved."
+                ),
+            )
+        )
+        return ()
 
     def _reconcile(self, state: AssessmentState, response: DiscoveryResponse) -> None:
         existing = {item.key: item for item in state.requirements}
@@ -761,7 +775,8 @@ class SufficiencyEngine:
                     evidence = self._evidence_for_quote(
                         state, proposal.evidence_quote or "", owners
                     )
-                    status = RequirementStatus.AVAILABLE
+                    if evidence:
+                        status = RequirementStatus.AVAILABLE
                 item = Requirement(
                     id=ids[proposal.key],
                     key=proposal.key,
@@ -782,9 +797,9 @@ class SufficiencyEngine:
                             state, proposal.evidence_quote or "", owners
                         )
                         status = (
-                            RequirementStatus.UNRESOLVED
-                            if previous.id in state.unresolved_contradictions
-                            else RequirementStatus.AVAILABLE
+                            RequirementStatus.AVAILABLE
+                            if evidence and previous.id not in state.unresolved_contradictions
+                            else RequirementStatus.UNRESOLVED
                         )
                     elif status is not RequirementStatus.ASSUMED:
                         status = RequirementStatus.UNRESOLVED

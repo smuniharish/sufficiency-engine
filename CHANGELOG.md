@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixes
+
+- Match evidence quotes despite whitespace differences, and leave requirements
+  unresolved with a warning instead of failing the assessment when a quote
+  cannot be matched to supplied task text or an accepted answer.
+
 ### Dependencies
 
 - Require AGXAI 2.0.2. Its public operations take one request object:
